@@ -577,6 +577,28 @@ func authMatchesTokenPartition(auth *Auth, token string) bool {
 	return authAccessToken(auth) == token || authOuterAccessToken(auth) == token
 }
 
+// Recovery follows the rejected credential; use_siwc supplies the default partition.
+func credentialRecoveryUsesSIWC(existing, updated *Auth) bool {
+	if existing != nil && existing.RejectedAccessToken != "" && existing.RejectedAccessToken == authOuterAccessToken(existing) {
+		return false
+	}
+	return IsCodexUseSIWC(updated)
+}
+
+func activeCredentialRefreshed(existing, auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	if auth.CodexRefreshPatch == nil {
+		return true
+	}
+	outer, siwc := auth.CodexRefreshPatch.AppliedPartitions(auth.Metadata)
+	if credentialRecoveryUsesSIWC(existing, auth) {
+		return siwc
+	}
+	return outer
+}
+
 func authRefreshToken(auth *Auth) string {
 	if token := authMetadataString(auth, "refresh_token"); token != "" {
 		return token
@@ -634,7 +656,8 @@ func CredentialsChanged(existing, incoming *Auth) bool {
 	if existing == nil || incoming == nil {
 		return false
 	}
-	if secretGrantChanged(existing, incoming) {
+	if outerCredentialsChanged(existing, incoming) || siwcCredentialsChanged(existing, incoming) ||
+		IsCodexUseSIWC(existing) != IsCodexUseSIWC(incoming) {
 		return true
 	}
 	existingUseSIWC, existingHasUseSIWC := parseBoolAny(existing.Metadata["use_siwc"])
@@ -652,7 +675,28 @@ func secretGrantChanged(existing, incoming *Auth) bool {
 	if existing == nil || incoming == nil {
 		return false
 	}
-	if authAccessToken(existing) != authAccessToken(incoming) || authOuterAccessToken(existing) != authOuterAccessToken(incoming) {
+	return outerCredentialsChanged(existing, incoming) || siwcCredentialsChanged(existing, incoming)
+}
+
+// activeCredentialsChanged reports changes to the credential selected for recovery.
+func activeCredentialsChanged(existing, incoming *Auth) bool {
+	if existing == nil || incoming == nil {
+		return false
+	}
+	if IsCodexUseSIWC(existing) != IsCodexUseSIWC(incoming) {
+		return true
+	}
+	if credentialRecoveryUsesSIWC(existing, incoming) {
+		return siwcCredentialsChanged(existing, incoming)
+	}
+	return outerCredentialsChanged(existing, incoming)
+}
+
+func outerCredentialsChanged(existing, incoming *Auth) bool {
+	if existing == nil || incoming == nil {
+		return false
+	}
+	if authOuterAccessToken(existing) != authOuterAccessToken(incoming) {
 		return true
 	}
 	if authRefreshToken(existing) != authRefreshToken(incoming) {
@@ -683,16 +727,14 @@ func secretGrantChanged(existing, incoming *Auth) bool {
 	if incomingKey == "" {
 		incomingKey = authMetadataString(incoming, "api_key")
 	}
-	if existingKey != incomingKey {
-		return true
-	}
-	if authSIWCTokenField(existing, "access_token") != authSIWCTokenField(incoming, "access_token") ||
+	return existingKey != incomingKey
+}
+
+func siwcCredentialsChanged(existing, incoming *Auth) bool {
+	return authSIWCTokenField(existing, "access_token") != authSIWCTokenField(incoming, "access_token") ||
 		authSIWCTokenField(existing, "refresh_token") != authSIWCTokenField(incoming, "refresh_token") ||
 		authSIWCTokenField(existing, "id_token") != authSIWCTokenField(incoming, "id_token") ||
-		authSIWCTokenField(existing, "client_id") != authSIWCTokenField(incoming, "client_id") {
-		return true
-	}
-	return false
+		authSIWCTokenField(existing, "client_id") != authSIWCTokenField(incoming, "client_id")
 }
 
 func isSIWCRefreshFailure(err error) bool {
@@ -1910,10 +1952,6 @@ func invalidGrantBackoffDuration(failures int) time.Duration {
 	return backoff
 }
 
-func (m *Manager) refreshAuth(ctx context.Context, id string) {
-	_, _ = m.refreshAuthForRequest(withBackgroundRefresh(ctx), id, "")
-}
-
 // refreshAuthForRequest performs a synchronous credential refresh for the given auth.
 // failedAccessToken lets concurrent callers reuse a refresh that already replaced the
 // access token that produced the unauthorized response.
@@ -2354,38 +2392,50 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		retryAfter := now.Add(backoff)
 		var logDeferred bool
 		var logDeferredExpired bool
+		releaseMutation := m.lockAuthMutation(id)
+		defer releaseMutation()
 		m.mu.Lock()
-		if current := m.auths[id]; current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion && !authDisallowsRefresh(current) {
-			pendingJob := m.refreshJobs[id]
-			isJobPending := pendingJob != nil && current.NextRefreshAfter.Equal(pendingJob.pendingUntil)
-			if isJobPending || current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(retryAfter) {
-				current.NextRefreshAfter = retryAfter
+		current := m.auths[id]
+		if current == nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		if current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, current) || authDisallowsRefresh(current) {
+			m.mu.Unlock()
+			if credentialVersion != 0 {
+				return nil, errVerifyCredentialSuperseded
 			}
-			m.auths[id] = current
-			if m.scheduler != nil {
-				m.scheduler.upsertAuth(current.Clone())
+			return nil, err
+		}
+		pendingJob := m.refreshJobs[id]
+		isJobPending := pendingJob != nil && current.NextRefreshAfter.Equal(pendingJob.pendingUntil)
+		if isJobPending || current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(retryAfter) {
+			current.NextRefreshAfter = retryAfter
+		}
+		m.auths[id] = current
+		if m.scheduler != nil {
+			m.scheduler.upsertAuth(current.Clone())
+		}
+		if isRefreshDeferred {
+			reasonKey := normalizeDeferredRefreshLogReason(err)
+			expired := !current.HasValidAccessToken(now)
+			if m.deferredRefreshLog == nil {
+				m.deferredRefreshLog = make(map[string]deferredRefreshLogEntry)
 			}
-			if isRefreshDeferred {
-				reasonKey := normalizeDeferredRefreshLogReason(err)
-				expired := !current.HasValidAccessToken(now)
-				if m.deferredRefreshLog == nil {
-					m.deferredRefreshLog = make(map[string]deferredRefreshLogEntry)
+			prev, seen := m.deferredRefreshLog[id]
+			if !seen ||
+				prev.reason != reasonKey ||
+				prev.expired != expired ||
+				prev.registrationEpoch != current.RegistrationEpoch ||
+				prev.credentialVersion != current.CredentialVersion {
+				m.deferredRefreshLog[id] = deferredRefreshLogEntry{
+					reason:            reasonKey,
+					expired:           expired,
+					registrationEpoch: current.RegistrationEpoch,
+					credentialVersion: current.CredentialVersion,
 				}
-				prev, seen := m.deferredRefreshLog[id]
-				if !seen ||
-					prev.reason != reasonKey ||
-					prev.expired != expired ||
-					prev.registrationEpoch != current.RegistrationEpoch ||
-					prev.credentialVersion != current.CredentialVersion {
-					m.deferredRefreshLog[id] = deferredRefreshLogEntry{
-						reason:            reasonKey,
-						expired:           expired,
-						registrationEpoch: current.RegistrationEpoch,
-						credentialVersion: current.CredentialVersion,
-					}
-					logDeferred = true
-					logDeferredExpired = expired
-				}
+				logDeferred = true
+				logDeferredExpired = expired
 			}
 		}
 		m.mu.Unlock()
@@ -2436,16 +2486,21 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		updated.Runtime = auth.Runtime
 	}
 	updated.LastRefreshedAt = now
-	updated.NextRefreshAfter = time.Time{}
+	activeRefreshed := activeCredentialRefreshed(auth, updated)
+	if activeRefreshed || base == nil || !base.NextRefreshAfter.After(now) {
+		updated.NextRefreshAfter = time.Time{}
+	} else {
+		updated.NextRefreshAfter = base.NextRefreshAfter
+	}
 	applyPreservedRenewalState(base, updated, updateModeRefresh, now)
 	if authHasUnchangedRejectedRefreshToken(updated) {
 		if exp, okExp := updated.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.After(now) {
 			updated.NextRefreshAfter = exp
 		}
 	}
-	applyPreservedRejectedTokens(base, updated, true)
+	applyPreservedRejectedTokens(auth, updated, activeRefreshed)
 	canServeWithAccessToken := !updated.RequiresSignIn || updated.HasValidAccessToken(now)
-	if canServeWithAccessToken && (updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken) {
+	if canServeWithAccessToken && activeRefreshed && !authMatchesTokenPartition(updated, updated.RejectedAccessToken) {
 		updated.RefreshFailures = 0
 		cleared := reconcileAuthGrantCooldownAfterRefresh(updated, base, true, now)
 		if !cleared && !updated.credentialRetryAfter.After(now) && !effectiveAuthForceUntil(updated).After(now) && !(updated.Quota.Exceeded && updated.Quota.NextRecoverAt.After(now)) {
@@ -2634,10 +2689,12 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	var decision RefreshFailureDecision
 	var disabledSnapshot *Auth
 	var schedulerSnapshot *Auth
+	releaseMutation := m.lockAuthMutation(id)
 	m.mu.Lock()
 	if current := m.auths[id]; current != nil {
-		if current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current) || authDisallowsRefresh(current) {
+		if current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, current) || authDisallowsRefresh(current) {
 			m.mu.Unlock()
+			releaseMutation()
 			if credentialVersion != 0 {
 				return errVerifyCredentialSuperseded
 			}
@@ -2667,6 +2724,12 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	if m.scheduler != nil && schedulerSnapshot != nil {
 		m.scheduler.upsertAuth(schedulerSnapshot)
 	}
+	if decision.Reschedule {
+		m.queueRefreshReschedule(id)
+	} else if decision.Unschedule {
+		m.queueRefreshUnschedule(id)
+	}
+	releaseMutation()
 	if decision.tosViolation {
 		m.persistRefreshedTOSViolation(ctx, id, base)
 	} else if decision.accountOnHold {
@@ -2676,11 +2739,6 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		m.forgetWeightedAuthUpTo(disabledSnapshot.ID, disabledSnapshot.RegistrationEpoch, disabledSnapshot.Generation)
 		m.invalidateDisabledSessionAffinity(disabledSnapshot)
 		m.applyDisabledModelProjections(disabledSnapshot, now)
-	}
-	if decision.Reschedule {
-		m.queueRefreshReschedule(id)
-	} else if decision.Unschedule {
-		m.queueRefreshUnschedule(id)
 	}
 	return err
 }

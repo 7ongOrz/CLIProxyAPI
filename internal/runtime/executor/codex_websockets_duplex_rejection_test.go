@@ -79,6 +79,7 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 			cfg := &config.Config{}
 			cfg.Codex.ResponseSteering = true
 			cfg.CodexResponseSteering = true
+			cfg.Routing.SessionAffinity = true
 			exec := NewCodexWebsocketsExecutor(cfg)
 			exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
 			credential := &auth.Auth{ID: "metadata-account", Provider: "codex", Attributes: map[string]string{"api_key": "test", "base_url": upstream.URL, "websockets": "true"}}
@@ -92,12 +93,7 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 			sent, failed, completed, terminated := false, false, false, false
 			for chunk := range result.Chunks {
 				if chunk.Err != nil {
-					var scoped interface{ IsRequestScoped() bool }
-					if !ambiguous || !errors.As(chunk.Err, &scoped) || !scoped.IsRequestScoped() {
-						t.Fatal(chunk.Err)
-					}
-					terminated = true
-					continue
+					t.Fatal(chunk.Err)
 				}
 				kind := ojson.GetBytes(chunk.Payload, "type").String()
 				id := ojson.GetBytes(chunk.Payload, "response.id").String()
@@ -111,7 +107,15 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 				if kind == "response.failed" {
 					failed = true
 					if ambiguous {
+						var scoped interface{ IsRequestScoped() bool }
+						if !errors.As(chunk.ResultErr, &scoped) || !scoped.IsRequestScoped() {
+							t.Fatalf("expected a request-scoped failure on the frame, got %v", chunk.ResultErr)
+						}
+						terminated = true
 						continue
+					}
+					if chunk.ResultErr != nil {
+						t.Fatalf("recoverable rejection ended the stream: %v", chunk.ResultErr)
 					}
 					want := "rejected-key"
 					if activeFailure {

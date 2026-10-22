@@ -5,10 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -152,86 +152,50 @@ func TestIssue7600CodexWebsocketOverloadExplicit503HonorsRetryAfter(t *testing.T
 }
 
 func TestIssue7600CodexBootstrapOverloadPreservesRetryAfter(t *testing.T) {
-	_, terminalBody, ok := codexTerminalFailureErrWithCooling([]byte(issue7600CapturedOverload326), false)
-	if !ok {
-		t.Fatal("codexTerminalFailureErrWithCooling returned ok=false, want true")
-	}
-	bootstrapErr := newCodexBootstrapOverloadErr(terminalBody)
-	if got := bootstrapErr.StatusCode(); got != http.StatusServiceUnavailable {
-		t.Fatalf("StatusCode() = %d, want 503", got)
-	}
-	assertIssue7600RetryAfter(t, bootstrapErr, 326*time.Second)
-
-	t.Run("top-level headers outrank nested error.headers across bootstrap failover", func(t *testing.T) {
-		conflicting := `{"type":"error","headers":{"retry-after":"326"},"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":{"retry-after":"1"}}}`
-		streamErr, body, okTerm := codexTerminalFailureErrWithCooling([]byte(conflicting), false)
-		if !okTerm {
-			t.Fatal("codexTerminalFailureErrWithCooling returned ok=false")
-		}
-		assertIssue7600RetryAfter(t, streamErr, 326*time.Second)
-
-		overloadErr := newCodexBootstrapOverloadErrWithRetryAfter(body, streamErr.RetryAfter())
-		if got := overloadErr.StatusCode(); got != http.StatusServiceUnavailable {
-			t.Fatalf("StatusCode() = %d, want 503", got)
-		}
-		assertIssue7600RetryAfter(t, overloadErr, 326*time.Second)
-	})
-
-	t.Run("invalid top-level Retry-After still shadows nested error.headers across bootstrap", func(t *testing.T) {
-		for _, tc := range []struct {
-			name    string
-			payload string
-		}{
-			{
-				name:    "non-numeric",
-				payload: `{"type":"error","headers":{"retry-after":"soon"},"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":{"retry-after":"1"}}}`,
-			},
-			{
-				name:    "empty-string",
-				payload: `{"type":"error","headers":{"retry-after":""},"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":{"retry-after":"1"}}}`,
-			},
-			{
-				name:    "whitespace",
-				payload: `{"type":"error","headers":{"retry-after":"   "},"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":{"retry-after":"1"}}}`,
-			},
-			{
-				name:    "null-value",
-				payload: `{"type":"error","headers":{"retry-after":null},"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":{"retry-after":"1"}}}`,
-			},
-			{
-				name:    "unsupported-object",
-				payload: `{"type":"error","headers":{"retry-after":{"seconds":1}},"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":{"retry-after":"1"}}}`,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				streamErr, body, okTerm := codexTerminalFailureErrWithCooling([]byte(tc.payload), false)
-				if !okTerm {
-					t.Fatal("codexTerminalFailureErrWithCooling returned ok=false")
+	for _, tc := range []struct {
+		name, outerHeader string
+		want              time.Duration
+	}{
+		{"nested", "", 326 * time.Second},
+		{"top level", `"15"`, 15 * time.Second},
+		{"invalid", `"soon"`, 0},
+		{"empty", `""`, 0},
+		{"whitespace", `"   "`, 0},
+		{"null", `null`, 0},
+		{"unsupported", `{"seconds":1}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := ojson.NewDocString(issue7600CapturedOverload326)
+			if tc.outerHeader != "" {
+				if err := frame.SetRawBytes("headers.retry-after", []byte(tc.outerHeader)); err != nil {
+					t.Fatal(err)
 				}
-				if got := streamErr.RetryAfter(); got != nil {
-					t.Fatalf("streamErr.RetryAfter() = %v, want nil", *got)
+			}
+			payload := frame.Bytes()
+			streamErr, _, ok := codexTerminalFailureErrWithCooling(payload, false)
+			if !ok {
+				t.Fatal("expected SSE terminal error")
+			}
+			wsFailure, ok := parseCodexWebsocketTerminalFailure(payload, false)
+			if !ok {
+				t.Fatal("expected WebSocket terminal error")
+			}
+			for _, upstream := range []cliproxyexecutor.StatusError{streamErr, wsFailure.upstreamErr} {
+				err := codexBootstrapFailoverError(upstream)
+				if got := err.StatusCode(); got != http.StatusServiceUnavailable {
+					t.Fatalf("status = %d, want 503", got)
 				}
-
-				overloadErr := newCodexBootstrapOverloadErrWithRetryAfter(body, streamErr.RetryAfter())
-				if got := overloadErr.StatusCode(); got != http.StatusServiceUnavailable {
-					t.Fatalf("StatusCode() = %d, want 503", got)
-				}
-				if got := overloadErr.RetryAfter(); got != nil {
-					t.Fatalf("overloadErr.RetryAfter() = %v, want nil", *got)
-				}
-
-				wsPayload := `{"type":"error","status":503,"headers":` + tc.payload[strings.Index(tc.payload, `"headers":`)+len(`"headers":`):]
-				wsErr, okWS := parseCodexWebsocketErrorWithCooling([]byte(wsPayload), false)
-				if !okWS {
-					t.Fatal("parseCodexWebsocketErrorWithCooling returned ok=false")
+				if tc.want > 0 {
+					assertIssue7600RetryAfter(t, err, tc.want)
+					continue
 				}
 				var retry interface{ RetryAfter() *time.Duration }
-				if errors.As(wsErr, &retry) && retry.RetryAfter() != nil {
-					t.Fatalf("wsErr.RetryAfter() = %v, want nil", *retry.RetryAfter())
+				if errors.As(err, &retry) && retry.RetryAfter() != nil {
+					t.Fatalf("invalid outer header must shadow the nested delay, got %v", *retry.RetryAfter())
 				}
-			})
-		}
-	})
+			}
+		})
+	}
 }
 
 func TestIssue7600HintPrecedencePreservedWithNestedHeaders(t *testing.T) {

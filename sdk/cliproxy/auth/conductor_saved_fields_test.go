@@ -214,6 +214,10 @@ func testManagerSavedFieldsConcurrentLifecycle(t *testing.T, saveErr error) {
 					if !ok || published.FileName != "saved-fields.json" || published.Attributes[AttributePath] != "/fixture/saved-fields.json" {
 						t.Fatalf("missing saved fields: %+v", published)
 					}
+					// The manager determines adoption from the grant returned by Save.
+					if published.AdoptedAt.IsZero() {
+						t.Fatal("published credential is missing its adoption time")
+					}
 					if concurrent == "MarkResult" {
 						state := published.ModelStates["model"]
 						if published.Failed != 1 || published.LastError == nil || state == nil || !state.Quota.Exceeded || !state.Unavailable {
@@ -228,8 +232,14 @@ func testManagerSavedFieldsConcurrentLifecycle(t *testing.T, saveErr error) {
 					store.mu.Lock()
 					saved := store.saved[len(store.saved)-1].Clone()
 					store.mu.Unlock()
-					if !reflect.DeepEqual(saved, published) {
+					if saved.ID != published.ID || saved.RegistrationEpoch != published.RegistrationEpoch ||
+						saved.CredentialVersion != published.CredentialVersion || saved.Generation != published.Generation {
 						t.Fatal("store retained an obsolete auth version")
+					}
+					if saved.Label != published.Label || saved.FileName != published.FileName ||
+						!reflect.DeepEqual(saved.Attributes, published.Attributes) || !reflect.DeepEqual(saved.Metadata, published.Metadata) ||
+						!reflect.DeepEqual(saved.ModelStates, published.ModelStates) {
+						t.Fatal("stored credential or model state differs from the published version")
 					}
 					if concurrent == "ReRegister" {
 						if published.RegistrationEpoch <= input.RegistrationEpoch {

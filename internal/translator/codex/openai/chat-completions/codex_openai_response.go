@@ -42,6 +42,38 @@ type messageStreamState struct {
 	queued             bool
 	pendingText        strings.Builder
 	pendingAnnotations []ojson.Result
+	textRunes          int64
+	contentOffset      int64
+	partOffsets        map[int64]int64
+}
+
+// Citation indices are part-relative; queued messages acquire their global offset on delivery.
+func (s *messageStreamState) recordTextPart(index int64, text string) {
+	if s.partOffsets == nil {
+		s.partOffsets = make(map[int64]int64)
+	}
+	if _, exists := s.partOffsets[index]; !exists {
+		s.partOffsets[index] = s.textRunes
+	}
+	s.textRunes += int64(utf8.RuneCountInString(text))
+}
+
+func (s *messageStreamState) partAnnotations(annotations []ojson.Result, index int64) []ojson.Result {
+	offset := s.partOffsets[index]
+	if offset == 0 {
+		return cloneCodexAnnotations(annotations)
+	}
+	adjusted := make([]ojson.Result, 0, len(annotations))
+	for _, annotation := range annotations {
+		doc := ojson.NewDocString(annotation.Raw)
+		for _, field := range []string{"start_index", "end_index"} {
+			if value := doc.Get(field); value.Exists() {
+				_ = doc.Set(field, value.Int()+offset)
+			}
+		}
+		adjusted = append(adjusted, ojson.Parse(doc.String()))
+	}
+	return adjusted
 }
 
 type toolCallStreamState struct {
@@ -254,6 +286,9 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 		if deltaResult := rootResult.Get("delta"); deltaResult.Exists() {
 			delta := deltaResult.String()
 			state := p.resolveOrCreateMessageDeltaState(rootResult, delta != "")
+			if state != nil {
+				state.recordTextPart(rootResult.Get("content_index").Int(), delta)
+			}
 			if state != nil && !state.phaseKnown {
 				if delta != "" {
 					state.pendingText.WriteString(delta)
@@ -280,8 +315,8 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 					_ = templateDoc.Set("choices.0.delta.content", "")
 				} else {
 					p.activeContentMessage = state
-					outDelta, sepRunes := p.prepareVisibleMessageDelta(state, delta)
-					citationOffset := p.emittedTextRunes + sepRunes
+					outDelta, _ := p.prepareVisibleMessageDelta(state, delta)
+					citationOffset := state.contentOffset
 					p.emittedTextRunes += int64(utf8.RuneCountInString(outDelta))
 					_ = templateDoc.Set("choices.0.delta.content", outDelta)
 					if len(state.pendingAnnotations) > 0 {
@@ -307,6 +342,9 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 			return [][]byte{}
 		}
 		state := p.resolveOrCreateMessageAnnotationState(rootResult)
+		if state != nil {
+			annotations = state.partAnnotations(annotations, rootResult.Get("content_index").Int())
+		}
 		if state != nil && state.phaseKnown && state.isCommentary {
 			return [][]byte{}
 		}
@@ -314,7 +352,11 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 			state.pendingAnnotations = append(state.pendingAnnotations, cloneCodexAnnotations(annotations)...)
 			return [][]byte{}
 		}
-		citations := buildCodexURLCitations(annotations, p.emittedTextRunes, p.citationKeys)
+		offset := p.emittedTextRunes
+		if state != nil {
+			offset = state.contentOffset
+		}
+		citations := buildCodexURLCitations(annotations, offset, p.citationKeys)
 		if len(citations) == 0 {
 			return [][]byte{}
 		}
@@ -453,19 +495,23 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 		}
 		if itemResult.Get("type").String() == "message" {
 			state, hadMessageTextDelta, isCommentary := p.consumeMessageDoneState(rootResult, itemResult)
-			if !hadMessageTextDelta {
-				for _, part := range itemResult.Get("content").Array() {
+			for index, part := range itemResult.Get("content").Array() {
+				if !hadMessageTextDelta {
+					var text string
 					switch part.Get("type").String() {
 					case "output_text":
-						state.pendingText.WriteString(part.Get("text").String())
+						text = part.Get("text").String()
 					case "refusal":
-						if txt := part.Get("refusal").String(); txt != "" {
-							state.pendingText.WriteString(txt)
-						} else {
-							state.pendingText.WriteString(part.Get("text").String())
+						text = part.Get("refusal").String()
+						if text == "" {
+							text = part.Get("text").String()
 						}
 					}
+					state.recordTextPart(int64(index), text)
+					state.pendingText.WriteString(text)
 				}
+				annotations := state.partAnnotations(codexAnnotationResults(part.Get("annotations")), int64(index))
+				state.pendingAnnotations = append(state.pendingAnnotations, annotations...)
 			}
 			if isCommentary {
 				state.pendingAnnotations = nil
@@ -477,7 +523,7 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 				}
 				return [][]byte{}
 			}
-			if doneAnnotations := codexAnnotationsFromEvent(rootResult); len(doneAnnotations) > 0 {
+			if doneAnnotations := codexAnnotationResults(itemResult.Get("annotations")); len(doneAnnotations) > 0 {
 				state.pendingAnnotations = append(state.pendingAnnotations, cloneCodexAnnotations(doneAnnotations)...)
 			}
 			if p.activeContentMessage != nil && p.activeContentMessage != state {
@@ -941,9 +987,9 @@ func buildCodexURLCitations(annotations []ojson.Result, runeOffset int64, seen m
 		}
 
 		url := annotation.Get("url").String()
-		key := url + "\x00" + strconv.FormatInt(rawStartIndex, 10)
+		key := url + "\x00" + strconv.FormatInt(startIndex, 10)
 		if url == "" {
-			key = annotation.Get("id").String() + "\x00" + strconv.FormatInt(rawStartIndex, 10)
+			key = annotation.Get("id").String() + "\x00" + strconv.FormatInt(startIndex, 10)
 		}
 		keys := []string{key}
 		if id := annotation.Get("id").String(); id != "" {
@@ -965,11 +1011,11 @@ func buildCodexURLCitations(annotations []ojson.Result, runeOffset int64, seen m
 			}
 		}
 
-		citationDoc := ojson.NewDocString(`{"type":"url_citation","url":"","title":"","start_index":0,"end_index":0}`)
-		_ = citationDoc.Set("url", url)
-		_ = citationDoc.Set("title", annotation.Get("title").String())
-		_ = citationDoc.Set("start_index", startIndex)
-		_ = citationDoc.Set("end_index", endIndex)
+		citationDoc := ojson.NewDocString(`{"type":"url_citation","url_citation":{"url":"","title":"","start_index":0,"end_index":0}}`)
+		_ = citationDoc.Set("url_citation.url", url)
+		_ = citationDoc.Set("url_citation.title", annotation.Get("title").String())
+		_ = citationDoc.Set("url_citation.start_index", startIndex)
+		_ = citationDoc.Set("url_citation.end_index", endIndex)
 		citations = append(citations, citationDoc.Bytes())
 	}
 	return citations
@@ -1055,6 +1101,8 @@ func (p *ConvertCliToOpenAIParams) resetMessageTextDeltaState() {
 	p.reasoningTrailingNewlines = 0
 	p.lastReasoningFromCommentary = false
 	p.lastReasoningMessageSeq = 0
+	p.citationKeys = make(map[string]struct{})
+	p.emittedTextRunes = 0
 }
 
 func (p *ConvertCliToOpenAIParams) prefixReasoningDelta(delta string) string {
@@ -1092,6 +1140,9 @@ func (p *ConvertCliToOpenAIParams) prepareVisibleMessageDelta(state *messageStre
 		text = codexMessageSeparator + text
 		sepRunes = int64(utf8.RuneCountInString(codexMessageSeparator))
 	}
+	if !state.contentStarted {
+		state.contentOffset = p.emittedTextRunes + sepRunes
+	}
 	state.contentStarted = true
 	p.emittedVisibleMessage = true
 	return text, sepRunes
@@ -1116,16 +1167,11 @@ func (p *ConvertCliToOpenAIParams) emitVisibleMessagePending(state *messageStrea
 	if text == "" && len(annotations) == 0 {
 		return nil
 	}
-	var citationOffset int64
 	if text != "" {
-		var sepRunes int64
-		text, sepRunes = p.prepareVisibleMessageDelta(state, text)
-		citationOffset = p.emittedTextRunes + sepRunes
+		text, _ = p.prepareVisibleMessageDelta(state, text)
 		p.emittedTextRunes += int64(utf8.RuneCountInString(text))
-	} else {
-		citationOffset = p.emittedTextRunes
 	}
-	citations := buildCodexURLCitations(annotations, citationOffset, p.citationKeys)
+	citations := buildCodexURLCitations(annotations, state.contentOffset, p.citationKeys)
 	if text == "" && len(citations) == 0 {
 		return nil
 	}

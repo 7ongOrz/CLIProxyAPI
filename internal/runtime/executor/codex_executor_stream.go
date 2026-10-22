@@ -10,10 +10,12 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/grokbuild"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -28,16 +30,17 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
-	if isCodexOpenAIImageRequest(opts) {
-		if errExpand := helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
-			return nil, compactionExpandError(errExpand)
-		}
-		return e.executeOpenAIImageStream(ctx, auth, req, opts)
-	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	isCompat, errExpand := e.expandCodexResponsesCompaction(ctx, auth, &req, &opts, baseModel)
 	if errExpand != nil {
 		return nil, compactionExpandError(errExpand)
+	}
+	return e.executeExpandedHTTPStream(ctx, auth, req, opts, baseModel, isCompat)
+}
+
+func (e *CodexExecutor) executeExpandedHTTPStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, isCompat bool) (_ *cliproxyexecutor.StreamResult, err error) {
+	if isCodexOpenAIImageRequest(opts) {
+		return e.executeOpenAIImageStream(ctx, auth, req, opts)
 	}
 	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
 		return e.executeCodexResponsesCompactionStream(ctx, auth, req, opts)
@@ -108,11 +111,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	_ = doc.Delete("previous_response_id")
 	normalizeCodexHTTPOptionsDoc(doc, true)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
-	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
-	inputItems, _ = ensureWebSearchToolForHistoryDocWithItems(doc, inputItems, opts.Headers)
-	if !useSIWC {
-		normalizeCodexInstructionsDoc(doc, preserveNativeOutput)
+	responsesLite := normalizeCodexResponsesLiteRequestDoc(doc, opts.Headers)
+	inputItems = ensureWebSearchToolForHistoryDoc(doc, inputItems, responsesLite)
+	if useSIWC {
+		inputItems = applyCodexSIWCRequestBodyRulesDoc(doc, inputItems, req)
+	} else {
+		if !responsesLite {
+			normalizeCodexInstructionsDoc(doc, preserveNativeOutput)
+		}
 		if helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
 			checkModel := req.Model
 			if strings.TrimSpace(checkModel) == "" {
@@ -123,10 +129,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				inputItems, _ = normalizeCodexImageGenerationToolsDocWithItems(doc, inputItems)
 			}
 		}
-	} else {
-		inputItems, _ = applyCodexSIWCRequestBodyRulesDocWithItems(doc, inputItems, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
 	}
-	normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
+	if !responsesLite {
+		normalizeCodexParallelToolCallsForToolsDoc(doc)
+	}
 	helps.NormalizeCodexToolSchemasDoc(doc)
 	inputItems, optimizeMultiAgentV2 := helps.OptimizeCodexMultiAgentV2RequestForAuthDocWithItems(doc, inputItems, ctx, opts.Headers, e.cfg, auth, isCompat)
 	replayScope, replayChanged, errReplay := applyCodexReasoningReplayCacheRequiredDocWithItems(ctx, from, req, opts, doc, inputItems)
@@ -175,7 +181,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
 		applyCodexRoutingHintWithServiceTier(ctx, request.Header, auth, upstreamModel, serviceTier, opts.Headers)
-		applyModelHeaderOverrides(request.Header, upstreamModel)
+		finalizeCodexHTTPHeaders(ctx, request.Header, auth, useSIWC, doc, upstreamModel, util.ResolveClientHeaders(request, opts.Headers))
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
@@ -299,7 +305,13 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		body = docBytes(doc)
 		doc = nil
 	}
-	translate := func(line []byte) [][]byte {
+	translateLine := func(line []byte) [][]byte {
+		// Restore the scanner's line ending. Synthesized comments already include it.
+		if responseFormat == sdktranslator.FormatOpenAIResponse &&
+			util.SSELineNeedsContinuation(bytes.TrimSpace(line)) &&
+			!bytes.HasSuffix(line, []byte("\n")) {
+			line = append(line, '\n')
+		}
 		if modelOnly != nil {
 			chunks := modelOnly(ctx, model, nil, nil, line, &param)
 			return claudeInputTokens.FinalizeTranslatedUsage(ctx, responseFormat, chunks, &param)
@@ -368,35 +380,19 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					}
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 					reporter.PublishFailure(ctx, streamErr)
-					overloadFailover := isCodexOverloadBootstrapFailure(terminalBody)
-					accountQuotaFailover := isCodexAccountQuotaError(terminalBody)
-					if overloadFailover || accountQuotaFailover {
-						timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
-						timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
-						if !timeoutReached {
-							// Transient capacity or account-wide quota rejection smuggled into
-							// an HTTP 200 stream. Fail the attempt before the downstream headers are
-							// committed so the conductor can transparently retry on another credential,
-							// and report the status the upstream refused to put on the wire.
-							if accountQuotaFailover {
-								helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap account quota rejection after %d buffered lines, failing over", bufferedFrames)
-								return nil, streamErr
-							}
-							helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap overload rejection after %d buffered lines, failing over", bufferedFrames)
-							if streamErr.StatusCode() == http.StatusTooManyRequests && streamErr.RetryAfter() != nil {
-								return nil, streamErr
-							}
-							return nil, newCodexBootstrapOverloadErrWithRetryAfter(terminalBody, streamErr.RetryAfter())
+					if clienterror.ClassifyCodexLimit(terminalBody) == clienterror.CodexAccountQuota || isCodexOverloadBootstrapFailure(terminalBody) {
+						elapsed := nowCodexBootstrap().Sub(bootstrapStart)
+						if bootstrapTimeout <= 0 || elapsed < bootstrapTimeout {
+							helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap rejection after %d buffered lines, failing over", bufferedFrames)
+							return nil, codexBootstrapFailoverError(streamErr)
 						}
-						helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap overload rejection after %d lines / %v, time budget exhausted; delivering in-stream", bufferedFrames, timeSinceStart)
+						helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap rejection after %d lines / %v, delivering in-stream", bufferedFrames, elapsed)
 					}
 					bootstrapTerminalErr = streamErr
 					break
 				}
-				if helps.HasMeaningfulCodexOutputDelta(data) {
-					sawOutputDelta = true
-				}
-				if helps.IsCodexTerminalEmptyIncomplete(data, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
+				sawOutputDelta = sawOutputDelta || helps.HasMeaningfulCodexOutputDelta(data)
+				if helps.IsCodexEmptyStreamFailure(responseFormat, data, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
 					closeBootstrapBody()
 					streamErr := newCodexEmptyIncompleteStreamError()
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
@@ -442,8 +438,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				isHandshake = true
 			}
 
-			chunks := translate(translatedLine)
-			if isHandshake && !terminalSuccess {
+			chunks := translateLine(translatedLine)
+			if isHandshake {
 				rawLineCount := scanner.RawLines()
 				frameBytes := scanner.RawBytes()
 				for i := range chunks {
@@ -472,9 +468,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 
 			initialChunks = chunks
 			streamStarted = true
-			if terminalSuccess {
-				immediateTerminal = true
-			}
+			immediateTerminal = terminalSuccess
 			break
 		}
 		scanner.SetBudgetChecker(nil)
@@ -588,10 +582,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					}
 					return
 				}
-				if helps.HasMeaningfulCodexOutputDelta(data) {
-					sawOutputDelta = true
-				}
-				if helps.IsCodexTerminalEmptyIncomplete(data, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
+				sawOutputDelta = sawOutputDelta || helps.HasMeaningfulCodexOutputDelta(data)
+				if helps.IsCodexEmptyStreamFailure(responseFormat, data, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
 					streamErr := newCodexEmptyIncompleteStreamError()
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 					reporter.PublishFailure(ctx, streamErr)
@@ -626,7 +618,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				translatedLine = bytes.Clone(line)
 			}
 
-			chunks := translate(translatedLine)
+			chunks := translateLine(translatedLine)
 			for i := range chunks {
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i], Incomplete: isIncompleteEvent}:

@@ -523,7 +523,7 @@ func TestCodexResponsesSingleSerializationAvoidsDoubleImageCopy(t *testing.T) {
 			OriginalRequest: payload,
 			Headers:         http.Header{"Session-Id": {"sess-9190-ws"}},
 		}
-		prepared, errPrep := wsExec.prepareCodexWebsocketStream(context.Background(), auth, req, opts)
+		prepared, errPrep := wsExec.prepareCodexWebsocketStream(context.Background(), auth, req, opts, newEphemeralCodexWebsocketSession())
 		if errPrep != nil {
 			t.Fatalf("prepareCodexWebsocketStream: %v", errPrep)
 		}
@@ -535,7 +535,7 @@ func TestCodexResponsesSingleSerializationAvoidsDoubleImageCopy(t *testing.T) {
 		res := testing.Benchmark(func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				if _, errBench := wsExec.prepareCodexWebsocketStream(context.Background(), auth, req, opts); errBench != nil {
+				if _, errBench := wsExec.prepareCodexWebsocketStream(context.Background(), auth, req, opts, newEphemeralCodexWebsocketSession()); errBench != nil {
 					b.Fatalf("prepareCodexWebsocketStream: %v", errBench)
 				}
 			}
@@ -784,14 +784,14 @@ func TestCodexResponsesSingleSerializationAvoidsDoubleImageCopy(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				docUncached := ojson.NewDoc(tc.raw)
-				changedUncached := ensureWebSearchToolForHistoryDoc(docUncached, nil)
+				ensureWebSearchToolForHistoryDoc(docUncached, nil, false)
 
 				docCached := ojson.NewDoc(tc.raw)
 				items := ojson.GetBytesNoCopy(tc.raw, "input").Array()
-				_, changedCached := ensureWebSearchToolForHistoryDocWithItems(docCached, items, nil)
+				ensureWebSearchToolForHistoryDoc(docCached, items, false)
 
-				if changedUncached != tc.wantChanged || changedCached != tc.wantChanged {
-					t.Fatalf("wantChanged=%v, got uncached=%v cached=%v", tc.wantChanged, changedUncached, changedCached)
+				if added := docCached.Get("tools.0.type").String() == "web_search"; added != tc.wantChanged {
+					t.Fatalf("web_search added = %v, want %v", added, tc.wantChanged)
 				}
 				if string(docCached.Bytes()) != string(docUncached.Bytes()) {
 					t.Fatalf("cached vs uncached web_search_call mismatch:\ncached:   %s\nuncached: %s", docCached.Bytes(), docUncached.Bytes())
@@ -1071,7 +1071,7 @@ func TestCodexResponsesPayloadRulesAvoidExtraFullBodyAllocations(t *testing.T) {
 		resWS := testing.Benchmark(func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				if _, errBench := wsExec.prepareCodexWebsocketStream(context.Background(), wsAuth, req, opts); errBench != nil {
+				if _, errBench := wsExec.prepareCodexWebsocketStream(context.Background(), wsAuth, req, opts, newEphemeralCodexWebsocketSession()); errBench != nil {
 					b.Fatalf("prepareCodexWebsocketStream: %v", errBench)
 				}
 			}
@@ -1208,7 +1208,7 @@ func BenchmarkCodexResponsesWebsocketPrep_SystemMessage_8MiBImage(b *testing.B) 
 	b.SetBytes(int64(len(payload)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, errPrep := wsExec.prepareCodexWebsocketStream(context.Background(), auth, req, opts); errPrep != nil {
+		if _, errPrep := wsExec.prepareCodexWebsocketStream(context.Background(), auth, req, opts, newEphemeralCodexWebsocketSession()); errPrep != nil {
 			b.Fatalf("prepareCodexWebsocketStream: %v", errPrep)
 		}
 	}

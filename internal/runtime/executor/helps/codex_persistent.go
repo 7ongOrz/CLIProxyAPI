@@ -23,7 +23,8 @@ func (turn *CodexPersistentTurn) Apply(ctx context.Context, doc *ojson.Doc, req 
 	}
 	if strings.TrimSpace(doc.Get("previous_response_id").String()) != "" {
 		// A bare response ID cannot prove that the parent received our developer context.
-		return &cliproxyexecutor.UpstreamWebsocketTurnError{FullContextRequired: true}
+		eventID := ojson.GetBytesNoCopy(req.Payload, "event_id").String()
+		return &cliproxyexecutor.UpstreamWebsocketTurnError{FullContextRequired: true, EventID: strings.Clone(eventID)}
 	}
 	if strings.TrimSpace(ojson.GetBytesNoCopy(req.Payload, "previous_response_id").String()) != "" {
 		// Codex HTTP drops the ID and runs with store=false. Never forward a

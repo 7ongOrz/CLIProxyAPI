@@ -496,9 +496,14 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			}
 			durationHomeExec := time.Since(startHomeExec)
 			if errCtx := execCtx.Err(); errCtx != nil {
-				releaseAttempt()
-				selection.End("attempt_canceled")
-				return cliproxyexecutor.Response{}, errCtx
+				if ctx.Err() != nil || errors.Is(errExecute, errCtx) || selection.Active() {
+					releaseAttempt()
+					selection.End("attempt_canceled")
+					return cliproxyexecutor.Response{}, errCtx
+				}
+				// A terminal WebSocket frame closes its selection before Execute returns.
+				// Preserve the completed attempt's metadata for result delivery.
+				execCtx = context.WithoutCancel(execCtx)
 			}
 			if isHomeExecutorPluginUnavailableError(errExecute) {
 				releaseAttempt()
@@ -538,7 +543,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			}
 			action, okAction := matchRequestScopedErrorAction(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
 			applyRequestScopedActionToResult(errExecute, action, okAction, &result)
-			if errCtx := execCtx.Err(); errCtx != nil {
+			if errCtx := ctx.Err(); errCtx != nil {
 				releaseAttempt()
 				selection.End("attempt_canceled")
 				return cliproxyexecutor.Response{}, errCtx
@@ -582,6 +587,13 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				continue
 			}
 			lastErr = keepPreferredCandidateError(lastErr, errExecute)
+			if cliproxyexecutor.DownstreamWebsocket(ctx) && selection.Retained() && isRequestScopedError(errExecute) {
+				releaseAttempt()
+				if !m.retainHomeWebsocketSelection(ctx, opts, routeModel, selection) {
+					selection.End("request_replay_retain_failed")
+				}
+				return cliproxyexecutor.Response{}, errExecute
+			}
 			if isTerminalRequestStopErrorForProvider(selection.Provider, errExecute) || (!isCredentialScopedError(errExecute) && isRequestInvalidError(errExecute)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errExecute) {
 				releaseAttempt()
 				selection.End("request_invalid")
@@ -673,10 +685,10 @@ func sanitizeDownstreamWebsocketFallbackRequest(ctx context.Context, auth *Auth,
 	if !cliproxyexecutor.DownstreamWebsocket(ctx) || AuthWebsocketsEnabled(auth) || len(req.Payload) == 0 {
 		return req
 	}
-	updated, errDelete := ojson.DeleteBytes(req.Payload, "generate")
-	if errDelete != nil {
+	doc := ojson.NewDoc(req.Payload)
+	if errDelete := doc.Delete("generate"); errDelete != nil {
 		return req
 	}
-	req.Payload = updated
+	req.Payload = doc.Bytes()
 	return req
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -88,7 +89,7 @@ func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) {
 	}
 	if len(f.nextFieldSuffix) > 0 {
 		trimmed := bytes.TrimLeft(chunk, " \t\r\n")
-		_, complete, _ := responsesSSEChunkField(trimmed)
+		_, complete, _ := util.SSEChunkField(trimmed)
 		lastLine := bytes.TrimSpace(f.nextFramePrefix[bytes.LastIndexByte(f.nextFramePrefix, '\n')+1:])
 		if complete && len(lastLine) > 0 && !bytes.HasPrefix(lastLine, []byte("data:")) {
 			f.nextFramePrefix = append(f.nextFramePrefix, f.nextFieldSuffix...)
@@ -96,7 +97,7 @@ func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) {
 		} else {
 			f.nextFieldSuffix = append(f.nextFieldSuffix, chunk...)
 			trimmed = bytes.TrimLeft(f.nextFieldSuffix, " \t\r\n")
-			_, _, partial := responsesSSEChunkField(trimmed)
+			_, _, partial := util.SSEChunkField(trimmed)
 			if partial {
 				return
 			}
@@ -109,12 +110,12 @@ func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) {
 		if found && json.Valid(payload) && ojson.GetBytesNoCopy(payload, "type").String() == "" &&
 			!responsesSSEHasField(f.nextFramePrefix, []byte("event:")) && responsesSSEFrameLen(f.nextFramePrefix) == 0 {
 			trimmed := bytes.TrimLeft(chunk, " \t\r\n")
-			field, complete, partial := responsesSSEChunkField(trimmed)
+			field, complete, partial := util.SSEChunkField(trimmed)
 			lastLine := bytes.TrimSpace(f.nextFramePrefix[bytes.LastIndexByte(f.nextFramePrefix, '\n')+1:])
-			_, _, lastPartial := responsesSSEChunkField(lastLine)
+			_, _, lastPartial := util.SSEChunkField(lastLine)
 			if complete && lastPartial {
 				joined := append(bytes.Clone(lastLine), trimmed...)
-				joinedField, joinedComplete, _ := responsesSSEChunkField(joined)
+				joinedField, joinedComplete, _ := util.SSEChunkField(joined)
 				if joinedComplete && (joinedField == "event" || joinedField == "data" || joinedField == "id" || joinedField == "retry" ||
 					(field != "" && field != "event" && field != "data" && field != "id" && field != "retry")) {
 					complete = false
@@ -139,7 +140,7 @@ func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) {
 	}
 	if responsesSSEHasEmptyEventData(f.pending) {
 		trimmed := bytes.TrimLeft(chunk, " \t\r\n")
-		field, complete, partial := responsesSSEChunkField(trimmed)
+		field, complete, partial := util.SSEChunkField(trimmed)
 		if partial {
 			f.nextFramePrefix = append(f.nextFramePrefix, chunk...)
 			return
@@ -219,7 +220,7 @@ func (f *responsesSSEFramer) Flush(w io.Writer) {
 	}
 	if len(f.nextFramePrefix) > 0 {
 		trimmed := bytes.TrimLeft(f.nextFramePrefix, " \t\r\n")
-		_, _, partial := responsesSSEChunkField(trimmed)
+		_, _, partial := util.SSEChunkField(trimmed)
 		if partial && !bytes.HasPrefix([]byte("data"), trimmed) {
 			f.writeFrame(w, f.pending)
 			f.pending = f.pending[:0]
@@ -744,11 +745,11 @@ func (f *responsesSSEFramer) repairCompletedPayload(payload []byte) []byte {
 	}
 	outputJSON.WriteByte(']')
 
-	repaired, err := ojson.SetRawBytes(payload, "response.output", outputJSON.Bytes())
-	if err != nil {
+	doc := ojson.NewDoc(payload)
+	if err := doc.SetRawBytes("response.output", outputJSON.Bytes()); err != nil {
 		return payload
 	}
-	return repaired
+	return doc.Bytes()
 }
 
 func responsesSSEFrameLen(chunk []byte) int {
@@ -805,21 +806,6 @@ func responsesSSECanEmitWithoutDelimiter(chunk []byte) bool {
 		return false
 	}
 	return responsesSSEDataLinesValid(trimmed)
-}
-
-func responsesSSEChunkField(chunk []byte) (name string, complete, partial bool) {
-	if len(chunk) == 0 {
-		return "", false, false
-	}
-	for i, b := range chunk {
-		if b == ':' || b == '\n' || b == '\r' {
-			return string(chunk[:i]), true, false
-		}
-		if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' && b != '.' {
-			return "", false, false
-		}
-	}
-	return "", false, true
 }
 
 func responsesSSEHasEmptyEventData(chunk []byte) bool {
@@ -880,34 +866,11 @@ func responsesSSENeedsLineBreak(pending, chunk []byte) bool {
 	}
 	for _, prefix := range [][]byte{[]byte("data:"), []byte("event:"), []byte("id:"), []byte("retry:"), []byte(":")} {
 		if bytes.HasPrefix(trimmed, prefix) {
-			return !responsesSSEDataEndsInsideJSONString(pending)
+			payload, _ := responsesSSEDataPayload(pending)
+			return util.SSEDataAllowsFieldBreak(payload)
 		}
 	}
 	return false
-}
-
-func responsesSSEDataEndsInsideJSONString(chunk []byte) bool {
-	payload, found := responsesSSEDataPayload(chunk)
-	payload = bytes.TrimSpace(payload)
-	if !found || len(payload) == 0 || (payload[0] != '{' && payload[0] != '[' && payload[0] != '"') {
-		return false
-	}
-	inString := false
-	escaped := false
-	for _, b := range payload {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inString && b == '\\' {
-			escaped = true
-			continue
-		}
-		if b == '"' {
-			inString = !inString
-		}
-	}
-	return inString
 }
 
 // OpenAIResponsesAPIHandler contains the handlers for OpenAIResponses API endpoints.
@@ -989,19 +952,6 @@ func (h *OpenAIResponsesAPIHandler) prepareCodexMultiAgentV2ToolsDoc(c *gin.Cont
 	return changed
 }
 
-func (h *OpenAIResponsesAPIHandler) prepareCodexMultiAgentV2Tools(c *gin.Context, payload []byte) []byte {
-	if len(payload) == 0 {
-		doc := ojson.NewDoc(nil)
-		h.prepareCodexMultiAgentV2ToolsDoc(c, doc)
-		return payload
-	}
-	doc := ojson.NewDoc(payload)
-	if !h.prepareCodexMultiAgentV2ToolsDoc(c, doc) {
-		return payload
-	}
-	return doc.Bytes()
-}
-
 func (h *OpenAIResponsesAPIHandler) prepareCodexOrphanDelegationDoc(c *gin.Context, doc *ojson.Doc) bool {
 	if h == nil || doc == nil {
 		return false
@@ -1018,17 +968,6 @@ func (h *OpenAIResponsesAPIHandler) prepareCodexOrphanDelegationDoc(c *gin.Conte
 	}
 	requestCtx = context.WithValue(requestCtx, "gin", c)
 	return multiagentv2.RewriteCodexOrphanDelegationInputDoc(doc, requestCtx, requestHeaders, true)
-}
-
-func (h *OpenAIResponsesAPIHandler) prepareCodexOrphanDelegation(c *gin.Context, payload []byte) []byte {
-	if len(payload) == 0 {
-		return payload
-	}
-	doc := ojson.NewDoc(payload)
-	if !h.prepareCodexOrphanDelegationDoc(c, doc) {
-		return payload
-	}
-	return doc.Bytes()
 }
 
 func (h *OpenAIResponsesAPIHandler) prepareCodexRequestPayload(c *gin.Context, payload []byte) []byte {
@@ -1394,10 +1333,12 @@ func isCodexResponsesClientRequest(c *gin.Context, extraUserAgents ...string) bo
 	}
 
 	switch originator := strings.ToLower(strings.TrimSpace(c.GetHeader("Originator"))); originator {
-	case "codex desktop", "codex-tui", "codex_cli_rs":
+	case "codex desktop", "codex-tui", "codex_cli_rs", "codex_vscode":
 		return true
 	default:
-		if strings.HasPrefix(originator, "codex desktop/") || strings.HasPrefix(originator, "codex-tui/") || strings.HasPrefix(originator, "codex_cli_rs/") || internalconfig.MatchCodexExtraOriginator(originator, extraUserAgents) {
+		if strings.HasPrefix(originator, "codex desktop/") || strings.HasPrefix(originator, "codex-tui/") ||
+			strings.HasPrefix(originator, "codex_cli_rs/") || strings.HasPrefix(originator, "codex_vscode/") ||
+			internalconfig.MatchCodexExtraOriginator(originator, extraUserAgents) {
 			return true
 		}
 	}

@@ -88,9 +88,10 @@ func TestIssue7738WrapStreamResultDoesNotRebufferFinishTail(t *testing.T) {
 		OriginalAlias: "my-alias",
 	}
 
-	res := manager.wrapStreamResult(
+	res := manager.wrapStreamResultWithCancel(
 		context.Background(),
-		auth,
+		context.Background(),
+		auth.Clone,
 		"antigravity",
 		"my-alias",
 		"my-alias",
@@ -101,6 +102,8 @@ func TestIssue7738WrapStreamResultDoesNotRebufferFinishTail(t *testing.T) {
 		true,
 		cliproxyexecutor.Options{},
 		1,
+		time.Now(),
+		nil,
 	)
 
 	got := string(collectIssue7738Stream(t, res))
@@ -147,9 +150,10 @@ func TestIssue7738WrapStreamResultFlushesUnterminatedFinalEvent(t *testing.T) {
 		OriginalAlias: "my-alias",
 	}
 
-	res := manager.wrapStreamResult(
+	res := manager.wrapStreamResultWithCancel(
 		context.Background(),
-		auth,
+		context.Background(),
+		auth.Clone,
 		"antigravity",
 		"my-alias",
 		"my-alias",
@@ -160,6 +164,8 @@ func TestIssue7738WrapStreamResultFlushesUnterminatedFinalEvent(t *testing.T) {
 		true,
 		cliproxyexecutor.Options{},
 		1,
+		time.Now(),
+		nil,
 	)
 
 	got := string(collectIssue7738Stream(t, res))
@@ -186,7 +192,7 @@ func TestIssue7738WrapStreamResultFlushesUnterminatedFinalEvent(t *testing.T) {
 
 // TestIssue7738WrapStreamResultFlushedGluedTailRecordsCompletion verifies that
 // forwarding the flushed tail through emit (after clearing rewriter) still runs
-// streamPayloadCompletionFlags on the flushed tail, so completion events that
+// the completion tracker on the flushed tail, so completion events that
 // were glued in the raw upstream chunk still mark CompletedResponse=true.
 func TestIssue7738WrapStreamResultFlushedGluedTailRecordsCompletion(t *testing.T) {
 	hook := newIssue7738ResultHook()
@@ -197,7 +203,7 @@ func TestIssue7738WrapStreamResultFlushedGluedTailRecordsCompletion(t *testing.T
 	close(remaining)
 
 	// On the raw chunk, the second line glues two JSON objects with "}data:", so
-	// streamPayloadCompletionFlags cannot parse response.completed until Finish()
+	// the tracker sees response.completed when Finish()
 	// flushes the normalized tail.
 	buffered := []cliproxyexecutor.StreamChunk{
 		{
@@ -214,9 +220,10 @@ func TestIssue7738WrapStreamResultFlushedGluedTailRecordsCompletion(t *testing.T
 		OriginalAlias: "my-alias",
 	}
 
-	res := manager.wrapStreamResult(
+	res := manager.wrapStreamResultWithCancel(
 		context.Background(),
-		auth,
+		context.Background(),
+		auth.Clone,
 		"antigravity",
 		"my-alias",
 		"my-alias",
@@ -227,6 +234,8 @@ func TestIssue7738WrapStreamResultFlushedGluedTailRecordsCompletion(t *testing.T
 		true,
 		cliproxyexecutor.Options{},
 		1,
+		time.Now(),
+		nil,
 	)
 
 	got := string(collectIssue7738Stream(t, res))
@@ -278,9 +287,10 @@ func TestIssue7738WrapStreamResultTailRespectsContextCancellation(t *testing.T) 
 			OriginalAlias: "my-alias",
 		}
 
-		res := manager.wrapStreamResult(
+		res := manager.wrapStreamResultWithCancel(
 			ctx,
-			auth,
+			ctx,
+			auth.Clone,
 			"antigravity",
 			"my-alias",
 			"my-alias",
@@ -291,6 +301,8 @@ func TestIssue7738WrapStreamResultTailRespectsContextCancellation(t *testing.T) 
 			true,
 			cliproxyexecutor.Options{},
 			1,
+			time.Now(),
+			nil,
 		)
 
 		// Read only the first emitted frame, then wait until the forwarder goroutine

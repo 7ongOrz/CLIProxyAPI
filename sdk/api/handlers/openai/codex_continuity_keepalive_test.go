@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -1571,55 +1572,45 @@ func TestResponsesSSEBootstrapRetriesRespectPreOutput429GateAndDisableCoolingBud
 }
 
 func TestResponsesWebsocketKeepAliveSuppressesQueuedTickAfterWaitEnds(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	intervals := make(chan time.Duration, 2)
-	tickCh := make(chan time.Time, 1)
-	tickerCreated := make(chan struct{})
-	tickerStopped := make(chan struct{})
-	var tickerOnce sync.Once
-	var stopOnce sync.Once
-	var pingCount atomic.Int32
-	var active atomic.Bool
-	active.Store(true)
-
-	done := make(chan error, 1)
-	go func() {
-		done <- runResponsesWebsocketKeepAliveWithTicker(
-			ctx,
-			intervals,
-			active.Load,
-			func() error {
-				pingCount.Add(1)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		intervals := make(chan time.Duration, 1)
+		intervals <- time.Second
+		active := true
+		pings := 0
+		done := make(chan error, 1)
+		go func() {
+			done <- runResponsesWebsocketKeepAlive(ctx, intervals, func() bool { return active }, func() error {
+				pings++
 				return nil
-			},
-			func(time.Duration) (<-chan time.Time, func()) {
-				tickerOnce.Do(func() { close(tickerCreated) })
-				return tickCh, func() {
-					stopOnce.Do(func() { close(tickerStopped) })
-				}
-			},
-		)
-	}()
+			})
+		}()
 
-	intervals <- 15 * time.Millisecond
-	<-tickerCreated
+		synctest.Wait()
+		// Let a tick reach the writer before it receives the interval update.
+		active = false
+		time.Sleep(time.Second)
+		synctest.Wait()
+		active = true
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if pings != 0 {
+			t.Fatalf("pings from the expired wait = %d, want 0", pings)
+		}
 
-	// Transition wait to inactive, then queue a tick and stop interval together.
-	// Whichever case select chooses first (<-ticks or <-intervals), stopCurrent()
-	// stops the ticker and shouldPing suppresses any queued tick.
-	active.Store(false)
-	tickCh <- time.Now()
-	intervals <- 0
-	<-tickerStopped
-	cancel()
-	if errRun := <-done; errRun != nil {
-		t.Fatalf("runResponsesWebsocketKeepAliveWithTicker error = %v", errRun)
-	}
-	if pingCount.Load() != 0 {
-		t.Fatalf("pingCount = %d, want 0 after wait ended", pingCount.Load())
-	}
+		intervals <- time.Second
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if pings != 1 {
+			t.Fatalf("pings after the new interval = %d, want 1", pings)
+		}
+	})
 }
 
 type wsPinnedFailoverQuotaExecutor struct {

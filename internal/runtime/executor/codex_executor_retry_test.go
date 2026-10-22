@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -23,6 +24,7 @@ func TestCodexQuotaErrorCredentialScope(t *testing.T) {
 		{name: "http usage limit", path: "http", body: `{"error":` + quota + `}`, want: true},
 		{name: "http top-level usage limit", path: "http", body: quota, want: true},
 		{name: "http usage limit without reset", path: "http", body: `{"error":{"type":"usage_limit_reached"}}`, want: true},
+		{name: "sse usage limit code", path: "terminal", body: `{"type":"error","error":{"code":"usage_limit_reached","resets_in_seconds":3600}}`, want: true},
 		{name: "sse error", path: "terminal", body: `{"type":"error","error":` + quota + `}`, want: true},
 		{name: "sse response failed", path: "terminal", body: `{"type":"response.failed","response":{"error":` + quota + `}}`, want: true},
 		{name: "websocket error", path: "websocket", body: `{"type":"error","status":429,"error":` + quota + `}`, want: true},
@@ -38,7 +40,7 @@ func TestCodexQuotaErrorCredentialScope(t *testing.T) {
 			case "http":
 				err = newCodexStatusErr(http.StatusTooManyRequests, []byte(test.body))
 			case "terminal":
-				terminalErr, _, ok := codexTerminalStreamErr([]byte(test.body))
+				terminalErr, _, ok := codexTerminalFailureErr([]byte(test.body))
 				if !ok {
 					t.Fatal("terminal error was not recognized")
 				}
@@ -93,9 +95,9 @@ func TestCodexQuotaErrorModelLevelCooling(t *testing.T) {
 			var err error
 			switch test.path {
 			case "http":
-				err = newCodexStatusErrWithCooling(http.StatusTooManyRequests, []byte(test.body), true)
+				err = newCodexStatusErrWithHeadersAndCooling(http.StatusTooManyRequests, nil, []byte(test.body), true)
 			case "terminal":
-				terminalErr, _, ok := codexTerminalStreamErrWithCooling([]byte(test.body), true)
+				terminalErr, _, ok := codexTerminalFailureErrWithCooling([]byte(test.body), true)
 				if !ok {
 					t.Fatal("terminal error was not recognized")
 				}
@@ -116,6 +118,44 @@ func TestCodexQuotaErrorModelLevelCooling(t *testing.T) {
 				if !errors.As(err, &retry) || retry.RetryAfter() == nil || *retry.RetryAfter() != time.Hour {
 					t.Errorf("model-level quota error must still preserve its retry reset: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestCodexTerminalQuotaCoolingScope(t *testing.T) {
+	payload := []byte(`{"type":"response.failed","response":{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}}`)
+	for _, modelLevelCooling := range []bool{false, true} {
+		t.Run(strconv.FormatBool(modelLevelCooling), func(t *testing.T) {
+			for _, parse := range []struct {
+				name string
+				fn   func([]byte, bool) (statusErr, bool)
+			}{
+				{"websocket", func(payload []byte, cooling bool) (statusErr, bool) {
+					failure, ok := parseCodexWebsocketTerminalFailure(payload, cooling)
+					var err statusErr
+					classified := ok && errors.As(failure.upstreamErr, &err)
+					return err, classified
+				}},
+				{"image", parseCodexOpenAIImageTerminalError},
+				{"terminal", func(payload []byte, cooling bool) (statusErr, bool) {
+					err, _, ok := codexTerminalFailureErrWithCooling(payload, cooling)
+					return err, ok
+				}},
+			} {
+				t.Run(parse.name, func(t *testing.T) {
+					err, ok := parse.fn(payload, modelLevelCooling)
+					if !ok || err.StatusCode() != http.StatusTooManyRequests {
+						t.Fatalf("quota result = %v, recognized = %t; want 429", err, ok)
+					}
+					wantCredentialScope := !modelLevelCooling
+					if err.IsCredentialScoped() != wantCredentialScope {
+						t.Fatalf("credential scope = %t, want %t", err.IsCredentialScoped(), wantCredentialScope)
+					}
+					if retry := err.RetryAfter(); retry == nil || *retry != time.Hour {
+						t.Fatalf("retry delay = %v, want one hour", retry)
+					}
+				})
 			}
 		})
 	}
@@ -241,43 +281,6 @@ func TestNewCodexStatusErrTreatsUsageLimitAsRetryableRateLimit(t *testing.T) {
 	}
 }
 
-func TestIsCodexUsageLimitError(t *testing.T) {
-	tests := []struct {
-		name string
-		body []byte
-		want bool
-	}{
-		{
-			name: "nested usage_limit_reached",
-			body: []byte(`{"error":{"type":"usage_limit_reached","resets_in_seconds":30}}`),
-			want: true,
-		},
-		{
-			name: "top-level usage_limit_reached",
-			body: []byte(`{"type":"usage_limit_reached"}`),
-			want: true,
-		},
-		{
-			name: "transient rate limit is excluded",
-			body: []byte(`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`),
-			want: false,
-		},
-		{
-			name: "empty body",
-			body: nil,
-			want: false,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isCodexUsageLimitError(tc.body); got != tc.want {
-				t.Fatalf("isCodexUsageLimitError = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestNewCodexStatusErrClassifiesKnownCodexFailures(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -296,6 +299,14 @@ func TestNewCodexStatusErrClassifiesKnownCodexFailures(t *testing.T) {
 			wantCode:   "context_too_large",
 		},
 		{
+			name:       "encrypted content",
+			statusCode: http.StatusBadRequest,
+			body:       []byte(`{"error":{"code":"invalid_encrypted_content","message":"Encrypted item failed validation."}}`),
+			wantStatus: http.StatusBadRequest,
+			wantType:   "invalid_request_error",
+			wantCode:   "thinking_signature_invalid",
+		},
+		{
 			name:       "thinking signature",
 			statusCode: http.StatusBadRequest,
 			body:       []byte(`{"error":{"message":"Invalid signature in thinking block","type":"invalid_request_error","code":"invalid_request_error"}}`),
@@ -307,6 +318,14 @@ func TestNewCodexStatusErrClassifiesKnownCodexFailures(t *testing.T) {
 			name:       "previous response missing",
 			statusCode: http.StatusBadRequest,
 			body:       []byte(`{"error":{"message":"No response found for previous_response_id resp_123","type":"invalid_request_error","code":"previous_response_not_found"}}`),
+			wantStatus: http.StatusBadRequest,
+			wantType:   "invalid_request_error",
+			wantCode:   "previous_response_not_found",
+		},
+		{
+			name:       "previous response legacy message",
+			statusCode: http.StatusBadRequest,
+			body:       []byte(`{"error":{"message":"No response found for previous_response_id resp_123"}}`),
 			wantStatus: http.StatusBadRequest,
 			wantType:   "invalid_request_error",
 			wantCode:   "previous_response_not_found",
@@ -329,6 +348,68 @@ func TestNewCodexStatusErrClassifiesKnownCodexFailures(t *testing.T) {
 				t.Fatalf("status code = %d, want %d", got, tc.wantStatus)
 			}
 			assertCodexErrorCode(t, err.Error(), tc.wantType, tc.wantCode)
+		})
+	}
+}
+
+func TestNewCodexStatusErrPreservesProviderCode(t *testing.T) {
+	for _, body := range []string{
+		`{"error":{"code":"invalid_prompt","message":"No response found for previous_response_id resp_123"}}`,
+		`{"error":{"code":"budget_reached","message":"This turn used too many tokens."}}`,
+		`{"error":{"code":"invalid_prompt","message":"Input quoted maximum context length."}}`,
+		`{"error":{"code":"invalid_prompt","message":"Input quoted refresh_token_reused."}}`,
+		`{"error":{"code":"invalid_prompt","message":"Check input."},"param":"invalid_encrypted_content"}`,
+	} {
+		if got := newCodexStatusErr(http.StatusBadRequest, []byte(body)).Error(); got != body {
+			t.Errorf("error body = %s, want %s", got, body)
+		}
+	}
+}
+
+func TestCodexWorkspaceDenialHeader(t *testing.T) {
+	raw := []byte(`{"error":{"code":"invalid_workspace_selected","message":"private details"}}`)
+	headers := http.Header{"X-Error-Json": {base64.StdEncoding.EncodeToString(raw)}}
+	err := newCodexStatusErrWithHeadersAndCooling(http.StatusForbidden, headers, nil, false)
+	if err.StatusCode() != http.StatusForbidden || err.Error() != `{"error":{"code":"invalid_workspace_selected"}}` {
+		t.Fatalf("workspace denial = %d %s", err.StatusCode(), err.Error())
+	}
+	for _, body := range []string{
+		`{"detail":{"code":"route_rate_limited"}}`,
+		`{"detail":{"code":"access_program_not_enabled"},"error":{"message":"Check the context window."}}`,
+	} {
+		err = newCodexStatusErrWithHeadersAndCooling(http.StatusForbidden, headers, []byte(body), false)
+		if err.Error() != body {
+			t.Fatalf("explicit provider response = %s, want %s", err.Error(), body)
+		}
+	}
+}
+
+func TestCodexStreamWorkspaceDenial(t *testing.T) {
+	header := base64.StdEncoding.EncodeToString([]byte(`{"error":{"code":"invalid_workspace_selected","message":"private details"}}`))
+	for _, tc := range []struct{ name, event, wantCode string }{
+		{"provider detail", `{"type":"error","status":403,"detail":{"code":"access_program_not_enabled"},"headers":{"x-error-json":"` + header + `"}}`, "access_program_not_enabled"},
+		{"identity header", `{"type":"error","status":403,"headers":{"x-error-json":"` + header + `"}}`, "invalid_workspace_selected"},
+		{"wrapped provider error", `{"type":"error","status":403,"body":{"error":{"code":"codex_workspace_access_denied","headers":{"X-Error-Json":"` + header + `"}}}}`, "codex_workspace_access_denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := []byte(tc.event)
+			sse, _, ok := codexTerminalFailureErrWithCooling(event, false)
+			if !ok || sse.StatusCode() != http.StatusForbidden {
+				t.Fatalf("SSE rejection = %v, want 403", sse)
+			}
+			ws, ok := parseCodexWebsocketTerminalFailure(event, false)
+			if !ok || ws.upstreamErr.StatusCode() != http.StatusForbidden {
+				t.Fatalf("WebSocket rejection = %v, want 403", ws.upstreamErr)
+			}
+			if e, ok := ws.upstreamErr.(interface{ Headers() http.Header }); ok && e.Headers().Get("X-Error-Json") != "" {
+				t.Fatal("WebSocket error forwards the private identity header")
+			}
+			for _, body := range []string{sse.Error(), ws.upstreamErr.Error()} {
+				assertCodexErrorCode(t, body, "", tc.wantCode)
+				if strings.Contains(body, "private details") || strings.Contains(body, header) {
+					t.Fatal("workspace error includes the private identity response")
+				}
+			}
 		})
 	}
 }
@@ -383,6 +464,7 @@ func TestCodexBillingQuotaErrorClassificationAndCredentialScope(t *testing.T) {
 			{name: "http_200_terminal_quota_code", path: "terminal", body: `{"type":"error","sequence_number":2,"error":` + quotaCodeObj + `}`},
 			{name: "http_200_response_failed", path: "terminal", body: `{"type":"response.failed","sequence_number":2,"response":{"error":` + billingErrObj + `}}`},
 			{name: "websocket_status_429_error", path: "websocket", body: `{"type":"error","status":429,"error":` + billingErrObj + `}`},
+			{name: "organization usage limit", path: "websocket", body: `{"type":"error","status":429,"error":{"code":"organization_usage_limit_exceeded"}}`},
 			{name: "websocket_status_402_error", path: "websocket", body: `{"type":"error","status":402,"error":` + billingErrObj + `}`},
 			{name: "websocket_body_error", path: "websocket", body: `{"type":"error","status":429,"body":{"error":` + billingErrObj + `}}`},
 		} {
@@ -390,7 +472,7 @@ func TestCodexBillingQuotaErrorClassificationAndCredentialScope(t *testing.T) {
 				var err error
 				switch tc.path {
 				case "http":
-					err = newCodexStatusErrWithCooling(http.StatusTooManyRequests, []byte(tc.body), modelLevelCooling)
+					err = newCodexStatusErrWithHeadersAndCooling(http.StatusTooManyRequests, nil, []byte(tc.body), modelLevelCooling)
 				case "terminal":
 					terminalErr, _, ok := codexTerminalFailureErrWithCooling([]byte(tc.body), modelLevelCooling)
 					if !ok {
@@ -427,8 +509,9 @@ func TestCodexBillingQuotaErrorClassificationAndCredentialScope(t *testing.T) {
 		`{"error":{"type":"usage_limit_reached","message":"You have hit your usage limit"}}`,
 	}
 	for _, body := range negative {
-		if isCodexBillingQuotaError([]byte(body)) {
-			t.Fatalf("isCodexBillingQuotaError unexpectedly matched %s", body)
+		err := newCodexStatusErrWithHeadersAndCooling(http.StatusTooManyRequests, nil, []byte(body), true)
+		if err.IsCredentialScoped() {
+			t.Fatalf("expected a model-scoped failure for %s", body)
 		}
 	}
 }
@@ -465,7 +548,7 @@ func TestCodexSubscriptionSharingUsageLimitErrorClassificationAndCredentialScope
 				var err error
 				switch tc.path {
 				case "http":
-					err = newCodexStatusErrWithCooling(tc.statusCode, []byte(tc.body), modelLevelCooling)
+					err = newCodexStatusErrWithHeadersAndCooling(tc.statusCode, nil, []byte(tc.body), modelLevelCooling)
 				case "terminal":
 					terminalErr, _, ok := codexTerminalFailureErrWithCooling([]byte(tc.body), modelLevelCooling)
 					if !ok {
@@ -502,13 +585,6 @@ func TestCodexSubscriptionSharingUsageLimitErrorClassificationAndCredentialScope
 			})
 		}
 	}
-
-	t.Run("terminal_failure_status_maps_to_429", func(t *testing.T) {
-		body := []byte(`{"error":` + prodErrObj + `}`)
-		if got := codexTerminalFailureStatus(body); got != http.StatusTooManyRequests {
-			t.Fatalf("codexTerminalFailureStatus = %d, want 429", got)
-		}
-	})
 
 	t.Run("parse_retry_after_honors_resets_at_and_resets_in_seconds", func(t *testing.T) {
 		now := time.Unix(1_700_000_000, 0)

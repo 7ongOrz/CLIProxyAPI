@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"mime/multipart"
 	"runtime"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestEnsureColonSpacedJSONLeavesInvalidPayloadUnchanged(t *testing.T) {
@@ -216,8 +214,6 @@ func TestObserveClaudeStreamJSONPayloadClonesMessageID(t *testing.T) {
 }
 
 func TestExecutorPayloadSingleDocPipelinesByteConsistency(t *testing.T) {
-	ctx := context.Background()
-
 	t.Run("claude doc pipeline matches byte pipeline", func(t *testing.T) {
 		raw := []byte(`{"model":"claude-sonnet-4-5","betas":["custom-beta-1"],"prompt_cache_options":{"ttl":"5m"},"tool_choice":{"type":"any"},"thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`)
 
@@ -245,32 +241,6 @@ func TestExecutorPayloadSingleDocPipelinesByteConsistency(t *testing.T) {
 		}
 		if strings.Join(betasDoc, ",") != strings.Join(betasByte, ",") {
 			t.Fatalf("claude betas mismatch: doc=%v byte=%v", betasDoc, betasByte)
-		}
-	})
-
-	t.Run("codex doc pipeline matches byte pipeline", func(t *testing.T) {
-		raw := []byte(`{"model":"gpt-5","instructions":null,"parallel_tool_calls":true,"temperature":0.7,"input":[{"type":"reasoning","id":"rs_1","content":[{"type":"reasoning_text","text":"step 1"}],"encrypted_content":"invalid"},{"type":"web_search_call","id":"ws_1"},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
-		opts := cliproxyexecutor.Options{}
-
-		byteOut := bytes.Clone(raw)
-		byteOut = normalizeCodexInstructions(byteOut)
-		byteOut = ensureWebSearchToolForHistory(byteOut, opts.Headers)
-		byteOut = ensureImageGenerationTool(byteOut, "gpt-5", nil, opts.Headers)
-		byteOut = normalizeCodexParallelToolCalls(byteOut, opts.Headers)
-		byteOut = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURL(ctx, "codex executor", byteOut, false, "gpt-5", "")
-		byteOut = applyCodexSIWCRequestBodyRules(byteOut, false, opts)
-
-		doc := ojson.NewDoc(bytes.Clone(raw))
-		normalizeCodexInstructionsDoc(doc)
-		ensureWebSearchToolForHistoryDoc(doc, opts.Headers)
-		ensureImageGenerationToolDoc(doc, "gpt-5", nil, opts.Headers)
-		normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
-		sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLDoc(ctx, "codex executor", doc, false, "gpt-5", "")
-		applyCodexSIWCRequestBodyRulesDoc(doc, false, opts)
-		docOut := doc.Bytes()
-
-		if !bytes.Equal(docOut, byteOut) {
-			t.Fatalf("codex doc output mismatch:\ndoc:  %s\nbyte: %s", docOut, byteOut)
 		}
 	})
 

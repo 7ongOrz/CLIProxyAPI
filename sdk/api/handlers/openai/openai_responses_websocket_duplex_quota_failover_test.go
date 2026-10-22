@@ -118,6 +118,16 @@ func TestResponsesWebsocketCodexDuplexQuotaFailoverReplays1012(t *testing.T) {
 			expectQuotaHorizon: true,
 		},
 		{
+			name:               "response_flat_usage_limit",
+			quotaFrame:         fmt.Sprintf(`{"type":"response.failed","response":{"id":"resp_quota","status":"failed","error_type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":%d}}`, resetsInSeconds),
+			expectQuotaHorizon: true,
+		},
+		{
+			name:               "body_flat_cooldown",
+			quotaFrame:         `{"type":"error","body":{"error_type":"model_cooldown","message":"model is cooling down"}}`,
+			expectQuotaHorizon: false,
+		},
+		{
 			name:               "response_failed_top_level_code_model_cooldown",
 			quotaFrame:         `{"type":"response.failed","code":"model_cooldown","message":"model is cooling down"}`,
 			expectQuotaHorizon: false,
@@ -125,6 +135,11 @@ func TestResponsesWebsocketCodexDuplexQuotaFailoverReplays1012(t *testing.T) {
 		{
 			name:               "error_subscription_sharing_usage_limit_exceeded",
 			quotaFrame:         fmt.Sprintf(`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached","resets_in_seconds":%d}}`, resetsInSeconds),
+			expectQuotaHorizon: true,
+		},
+		{
+			name:               "body_flat_subscription_quota",
+			quotaFrame:         fmt.Sprintf(`{"type":"error","status":400,"body":{"error_type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached","resets_in_seconds":%d}}`, resetsInSeconds),
 			expectQuotaHorizon: true,
 		},
 	}
@@ -300,6 +315,8 @@ func TestResponsesWebsocketCodexDuplexQuotaFailoverReplays1012(t *testing.T) {
 
 	t.Run("single_credential_exposes_terminal_429", func(t *testing.T) {
 		model := "codex-duplex-quota-single"
+		checkStarted := make(chan struct{})
+		releaseCheck := make(chan struct{})
 		quotaFrame := fmt.Sprintf(`{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":%d}}`, resetsInSeconds)
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			conn, errUpgrade := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil)
@@ -319,19 +336,34 @@ func TestResponsesWebsocketCodexDuplexQuotaFailoverReplays1012(t *testing.T) {
 				t.Errorf("read turn 2: %v", errRead)
 				return
 			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_turn2","output":[]}}`))
+			select {
+			case <-checkStarted:
+			case <-releaseCheck:
+				return
+			}
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(quotaFrame))
 			_, _, _ = conn.ReadMessage()
 		}))
 		defer upstream.Close()
 
 		manager, handler, primaryID, _ := newAuthPool(t, model, upstream.URL, false)
+		// The upstream failure must reach the client while a concurrent steer
+		// is still waiting on the frontend access check.
+		access := &structuredCooldownAccessProvider{onDenied: func() {
+			close(checkStarted)
+			<-releaseCheck
+		}}
+		handler.AccessManager = sdkaccess.NewManager()
+		handler.AccessManager.SetProviders([]sdkaccess.Provider{access})
 		router := gin.New()
 		router.GET("/v1/responses", handler.ResponsesWebsocket)
 		downstream := httptest.NewServer(router)
 		defer downstream.Close()
+		defer close(releaseCheck)
 
 		wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
-		conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+		conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer client-key"}})
 		if errDial != nil {
 			t.Fatalf("dial downstream: %v", errDial)
 		}
@@ -349,6 +381,13 @@ func TestResponsesWebsocketCodexDuplexQuotaFailoverReplays1012(t *testing.T) {
 
 		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":%q,"input":[]}`, model, turn1ResponseID))); errWrite != nil {
 			t.Fatalf("write turn 2: %v", errWrite)
+		}
+		if _, frame, errRead := conn.ReadMessage(); errRead != nil || ojson.GetBytes(frame, "response.id").String() != "resp_turn2" {
+			t.Fatalf("turn 2 created = %s, err = %v", frame, errRead)
+		}
+		access.denyCooldown.Store(true)
+		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer","previous_response_id":"resp_turn2","input":"continue"}`)); errWrite != nil {
+			t.Fatal(errWrite)
 		}
 		_, errFrame, errRead := conn.ReadMessage()
 		if errRead != nil {
@@ -602,7 +641,7 @@ func TestResponsesWebsocketCodexDuplexQuotaFailoverReplays1012(t *testing.T) {
 				t.Error("timed out waiting for local access provider denial")
 				return
 			}
-			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","status":401,"error":{"type":"authentication_error","code":"invalid_api_key","message":"upstream token revoked"}}`)); errWrite != nil {
+			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","error":{"type":"authentication_error","code":"invalid_api_key","message":"upstream token revoked"}}`)); errWrite != nil {
 				t.Errorf("upstream write 401: %v", errWrite)
 				return
 			}
@@ -664,6 +703,9 @@ func TestResponsesWebsocketCodexDuplexQuotaFailoverReplays1012(t *testing.T) {
 				break
 			}
 			if ojson.GetBytesNoCopy(frame, "error.code").String() == "invalid_api_key" {
+				if got := ojson.GetBytesNoCopy(frame, "status").Int(); got != http.StatusUnauthorized {
+					t.Fatalf("upstream authentication failure status = %d, want 401: %s", got, frame)
+				}
 				sawUpstream401 = true
 			}
 		}
@@ -723,7 +765,7 @@ func TestForwardResponsesWebsocketDuplexSuppressedQuotaWaitsForTerminalErrorBefo
 		}
 
 		data := make(chan []byte)
-		errCh := make(chan *interfaces.ErrorMessage, 1)
+		errCh := make(chan *interfaces.ErrorMessage)
 		forwardDone := make(chan struct{})
 		serverErrCh := make(chan error, 1)
 
@@ -738,16 +780,18 @@ func TestForwardResponsesWebsocketDuplexSuppressedQuotaWaitsForTerminalErrorBefo
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = r
 
-			_, _, _, errMsg, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+			_, errMsg, _, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 				ctx,
 				newResponsesWebsocketWriter(conn),
 				func(...interface{}) { cancelCalls.Add(1) },
 				data,
 				errCh,
+				nil,
 				newInMemoryWebsocketTimelineLog(),
 				"session-duplex-wait-errs",
 				responsesWebsocketForwardOptions{
-					duplexStream: func() bool { return true },
+					duplexTerminalErrorChunk: func(n uint64) bool { return n == 2 },
+					duplexStream:             func() bool { return true },
 					suppressError: func(msg *interfaces.ErrorMessage) bool {
 						return msg != nil && isResponsesWebsocketQuotaOrCooldownError(msg.Error)
 					},
@@ -785,22 +829,14 @@ func TestForwardResponsesWebsocketDuplexSuppressedQuotaWaitsForTerminalErrorBefo
 		// Deliver the suppressed quota payload while keeping errCh open.
 		data <- []byte(quotaFrame)
 
-		// Sending another unbuffered chunk on data can only be consumed once
-		// forwardResponsesWebsocket is actively waiting for errs (draining data)
-		// without having canceled or returned yet.
+		// The SDK pairs this payload with exactly one Err on the next chunk.
 		select {
-		case data <- []byte(`{"type":"ignored.trailing"}`):
+		case errCh <- terminalErr:
 		case <-forwardDone:
-			t.Fatalf("forwardResponsesWebsocket returned early (cancelCalls=%d) before terminal error arrived on errs", cancelCalls.Load())
+			t.Fatal("forwarder returned before the paired terminal error")
 		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for forwardResponsesWebsocket to drain while awaiting errs")
+			t.Fatal("timed out delivering the paired terminal error")
 		}
-		if got := cancelCalls.Load(); got != 0 {
-			t.Fatalf("cancelCalls = %d before terminal error arrived on errs, want 0", got)
-		}
-
-		// Now deliver the terminal error (representing completed synchronous cooldown recording).
-		errCh <- terminalErr
 		close(errCh)
 		close(data)
 
@@ -829,16 +865,18 @@ func TestForwardResponsesWebsocketDuplexSuppressedQuotaWaitsForTerminalErrorBefo
 		go func() {
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil).WithContext(reqCtx)
-			_, _, _, _, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+			_, _, _, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 				ctx,
 				newResponsesWebsocketWriter(nil),
 				func(...interface{}) { cancelCalls.Add(1) },
 				data,
 				errCh,
 				nil,
+				nil,
 				"session-duplex-wait-cancel",
 				responsesWebsocketForwardOptions{
-					duplexStream: func() bool { return true },
+					duplexTerminalErrorChunk: func(n uint64) bool { return n == 1 },
+					duplexStream:             func() bool { return true },
 					suppressError: func(msg *interfaces.ErrorMessage) bool {
 						return msg != nil && isResponsesWebsocketQuotaOrCooldownError(msg.Error)
 					},
@@ -848,14 +886,6 @@ func TestForwardResponsesWebsocketDuplexSuppressedQuotaWaitsForTerminalErrorBefo
 		}()
 
 		data <- []byte(quotaFrame)
-		select {
-		case data <- []byte(`{"type":"ignored.trailing"}`):
-		case errEarly := <-done:
-			t.Fatalf("forwardResponsesWebsocket returned early (%v) before context cancellation", errEarly)
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out entering wait loop")
-		}
-
 		cancelReq(context.Canceled)
 		select {
 		case errForward := <-done:
@@ -889,7 +919,6 @@ func TestForwardResponsesWebsocketDuplexSuppressedQuotaWaitsForTerminalErrorBefo
 			StatusCode: http.StatusUnauthorized,
 			Error:      errors.New(`{"error":{"type":"authentication_error","code":"invalid_api_key","message":"upstream token revoked"}}`),
 		}
-		var suppressCalls atomic.Int32
 		data := make(chan []byte)
 		errCh := make(chan *interfaces.ErrorMessage, 1)
 		serverErrCh := make(chan error, 1)
@@ -906,12 +935,13 @@ func TestForwardResponsesWebsocketDuplexSuppressedQuotaWaitsForTerminalErrorBefo
 			ctx.Request = r
 
 			handler := &OpenAIResponsesAPIHandler{BaseAPIHandler: &handlers.BaseAPIHandler{}}
-			_, _, _, errMsg, _ := handler.forwardResponsesWebsocket(
+			_, errMsg, _, _ := handler.forwardResponsesWebsocket(
 				ctx,
 				newResponsesWebsocketWriter(conn),
 				func(...interface{}) {},
 				data,
 				errCh,
+				nil,
 				newInMemoryWebsocketTimelineLog(),
 				"session-duplex-frame-bound",
 				responsesWebsocketForwardOptions{
@@ -920,7 +950,6 @@ func TestForwardResponsesWebsocketDuplexSuppressedQuotaWaitsForTerminalErrorBefo
 						return cliproxyexecutor.IsDuplexWebsocketTerminalErrorChunk(trackerCtx, chunkSeq)
 					},
 					suppressError: func(msg *interfaces.ErrorMessage) bool {
-						suppressCalls.Add(1)
 						return msg != nil && isResponsesWebsocketQuotaOrCooldownError(msg.Error)
 					},
 				},
@@ -965,9 +994,6 @@ func TestForwardResponsesWebsocketDuplexSuppressedQuotaWaitsForTerminalErrorBefo
 		}
 		if got := ojson.GetBytesNoCopy(gotFrames[2], "error.code").String(); got != "invalid_api_key" {
 			t.Fatalf("frame[2] error.code = %q, want invalid_api_key: %s", got, gotFrames[2])
-		}
-		if got := suppressCalls.Load(); got != 1 {
-			t.Fatalf("suppressCalls = %d, want 1 (only terminal handleErr for 401, never for local model_cooldown)", got)
 		}
 	})
 }

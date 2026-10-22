@@ -3,16 +3,20 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -325,7 +329,7 @@ func TestCodexExecutorReplayedWebSearchCallHistoryEnsuresWebSearchTool_Issue6770
 		}, cliproxyexecutor.Options{
 			SourceFormat: sdktranslator.FromString("openai-response"),
 			Stream:       true,
-		})
+		}, newEphemeralCodexWebsocketSession())
 		if err != nil {
 			t.Fatalf("prepareCodexWebsocketStream() error = %v", err)
 		}
@@ -350,7 +354,7 @@ func TestCodexExecutorReplayedWebSearchCallHistoryEnsuresWebSearchTool_Issue6770
 		}, cliproxyexecutor.Options{
 			SourceFormat: sdktranslator.FromString("openai-response"),
 			Stream:       true,
-		})
+		}, newEphemeralCodexWebsocketSession())
 		if err != nil {
 			t.Fatalf("prepareCodexWebsocketStream() error = %v", err)
 		}
@@ -382,7 +386,7 @@ func TestCodexExecutorReplayedWebSearchCallHistoryEnsuresWebSearchTool_Issue6770
 			SourceFormat: sdktranslator.FromString("openai-response"),
 			Headers:      headers,
 			Stream:       true,
-		})
+		}, newEphemeralCodexWebsocketSession())
 		if err != nil {
 			t.Fatalf("prepareCodexWebsocketStream() error = %v", err)
 		}
@@ -458,9 +462,9 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 		`{"type":"message","role":"user","content":[{"type":"input_text","text":"continue on GPT"}]}` +
 		`]}`
 
-	assertExpandedAndNativePreserved := func(t *testing.T, body []byte) {
+	expandedText := func(t *testing.T, body []byte) string {
 		t.Helper()
-		if bytes.Contains(body, []byte("cpa-ag-compact-v1:")) || bytes.Contains(body, []byte("cmp_ag_compact_1")) {
+		if bytes.Contains(body, []byte("cpa-ag-compact-v1:")) || bytes.Contains(body, []byte("cmp_ag_compact_")) {
 			t.Fatalf("CPA compaction capsule leaked to Codex upstream: %s", body)
 		}
 		input := ojson.GetBytes(body, "input").Array()
@@ -470,126 +474,110 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 		if input[0].Get("type").String() != "message" || input[0].Get("role").String() != "developer" {
 			t.Fatalf("input[0] = %s, want developer message", input[0].Raw)
 		}
-		if !strings.Contains(input[0].Get("content.0.text").String(), summaryText) {
-			t.Fatalf("input[0] text = %q, want summary %q", input[0].Get("content.0.text").String(), summaryText)
-		}
 		if input[1].Get("type").String() != "compaction" || input[1].Get("encrypted_content").String() != "gAAAAABnative-openai-compaction" {
-			t.Fatalf("native OpenAI compaction item not preserved at input[1]: %s", input[1].Raw)
+			t.Fatalf("input[1] = %s, want the original OpenAI compaction item", input[1].Raw)
+		}
+		return input[0].Get("content.0.text").String()
+	}
+
+	recordExpansions := func(counts map[string]int) *cliproxyexecutor.CompactionHooks {
+		return &cliproxyexecutor.CompactionHooks{
+			Expand: func(_ context.Context, item cliproxyexecutor.CompactionExpandHookRequest) cliproxyexecutor.CompactionExpandHookResponse {
+				counts[item.ItemID]++
+				return cliproxyexecutor.CompactionExpandHookResponse{}
+			},
 		}
 	}
 
-	t.Run("ExecuteStream expands CPA capsule and preserves native OpenAI compaction", func(t *testing.T) {
-		var gotBody []byte
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, _ := io.ReadAll(r.Body)
-			gotBody = body
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n"))
-		}))
-		defer server.Close()
+	for _, tc := range []struct {
+		name     string
+		stream   bool
+		fallback bool
+		alt      string
+	}{
+		{name: "HTTP"},
+		{name: "SSE", stream: true},
+		{name: "compact", alt: "responses/compact"},
+		{name: "WebSocket to HTTP", fallback: true},
+		{name: "WebSocket to SSE", fallback: true, stream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody atomic.Value
+			var attemptedUpgrade atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("X-Session"); got != "compact-session" {
+					t.Errorf("%s X-Session = %q, want compact-session", r.Method, got)
+				}
+				if websocket.IsWebSocketUpgrade(r) {
+					attemptedUpgrade.Store(true)
+					w.WriteHeader(http.StatusUpgradeRequired)
+					return
+				}
+				if tc.alt != "" && r.URL.Path != "/"+tc.alt {
+					t.Errorf("request path = %q, want /%s", r.URL.Path, tc.alt)
+				}
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil {
+					t.Errorf("read upstream request: %v", errRead)
+				}
+				gotBody.Store(body)
+				if r.URL.Path == "/responses/compact" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"id":"resp_compact_1","object":"response.compaction","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`))
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(`data: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}` + "\n\n"))
+			}))
+			defer server.Close()
 
-		executor := NewCodexExecutor(&config.Config{})
-		auth := &cliproxyauth.Auth{
-			Provider: "codex",
-			Attributes: map[string]string{
-				"base_url": server.URL,
-				"api_key":  "test",
-			},
-		}
-
-		streamResult, err := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
-			Model:   "gpt-6.1-sol",
-			Payload: []byte(mixedPayload),
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatOpenAIResponse,
-			OriginalRequest: []byte(mixedPayload),
-			Stream:          true,
-		})
-		if err != nil {
-			t.Fatalf("ExecuteStream() error = %v", err)
-		}
-		for chunk := range streamResult.Chunks {
-			if chunk.Err != nil {
-				t.Fatalf("stream chunk error = %v", chunk.Err)
+			auth := codexTestAuth(server.URL)
+			auth.Provider = "codex"
+			auth.Attributes["header:X-Session"] = "$CPA-SESSION-ID"
+			req := cliproxyexecutor.Request{Model: "gpt-6.1-sol", Payload: []byte(mixedPayload)}
+			opts := cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatOpenAIResponse,
+				OriginalRequest: req.Payload,
+				Metadata:        map[string]any{cliproxyexecutor.CanonicalSessionIDMetadataKey: "compact-session"},
+				Stream:          tc.stream,
+				Alt:             tc.alt,
 			}
-		}
-		assertExpandedAndNativePreserved(t, gotBody)
-	})
-
-	t.Run("Execute and executeCompact expand CPA capsule and preserve native OpenAI compaction", func(t *testing.T) {
-		var gotResponsesBody []byte
-		var gotCompactBody []byte
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, _ := io.ReadAll(r.Body)
-			if r.URL.Path == "/responses/compact" {
-				gotCompactBody = body
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"id":"resp_compact_1","object":"response.compaction","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`))
-				return
+			var executor cliproxyauth.ProviderExecutor
+			expansions := make(map[string]int)
+			if tc.fallback {
+				executor = NewCodexWebsocketsExecutor(&config.Config{})
+				opts.CompactionHooks = recordExpansions(expansions)
+			} else {
+				executor = NewCodexExecutor(&config.Config{})
 			}
-			gotResponsesBody = body
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n"))
-		}))
-		defer server.Close()
-
-		executor := NewCodexExecutor(&config.Config{})
-		auth := &cliproxyauth.Auth{
-			Provider: "codex",
-			Attributes: map[string]string{
-				"base_url": server.URL,
-				"api_key":  "test",
-			},
-		}
-
-		_, errExec := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
-			Model:   "gpt-6.1-sol",
-			Payload: []byte(mixedPayload),
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatOpenAIResponse,
-			OriginalRequest: []byte(mixedPayload),
+			if tc.stream {
+				result, err := executor.ExecuteStream(t.Context(), auth, req, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+				}
+			} else if _, err := executor.Execute(t.Context(), auth, req, opts); err != nil {
+				t.Fatal(err)
+			}
+			if got := attemptedUpgrade.Load(); got != tc.fallback {
+				t.Fatalf("attempted WebSocket upgrade = %t, want %t", got, tc.fallback)
+			}
+			if tc.fallback && !maps.Equal(expansions, map[string]int{"cmp_ag_compact_1": 1, "cmp_native_1": 1}) {
+				t.Fatalf("expansion calls = %v, want one per capsule across both transports", expansions)
+			}
+			body, _ := gotBody.Load().([]byte)
+			if got := expandedText(t, body); !strings.Contains(got, summaryText) {
+				t.Fatalf("expanded text = %q, want summary %q", got, summaryText)
+			}
 		})
-		if errExec != nil {
-			t.Fatalf("Execute() error = %v", errExec)
-		}
-		assertExpandedAndNativePreserved(t, gotResponsesBody)
+	}
 
-		_, errCompact := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
-			Model:   "gpt-6.1-sol",
-			Payload: []byte(mixedPayload),
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatOpenAIResponse,
-			OriginalRequest: []byte(mixedPayload),
-			Alt:             "responses/compact",
-		})
-		if errCompact != nil {
-			t.Fatalf("Execute(responses/compact) error = %v", errCompact)
-		}
-		assertExpandedAndNativePreserved(t, gotCompactBody)
-	})
-
-	t.Run("prepareCodexWebsocketStream and CountTokens expand CPA capsule", func(t *testing.T) {
-		wsExecutor := NewCodexWebsocketsExecutor(&config.Config{})
-		auth := &cliproxyauth.Auth{
-			Provider: "codex",
-			Attributes: map[string]string{
-				"base_url": "http://127.0.0.1:1",
-				"api_key":  "test",
-			},
-		}
-		prepared, errPrep := wsExecutor.prepareCodexWebsocketStream(context.Background(), auth, cliproxyexecutor.Request{
-			Model:   "gpt-6.1-sol",
-			Payload: []byte(mixedPayload),
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatOpenAIResponse,
-			OriginalRequest: []byte(mixedPayload),
-			Stream:          true,
-		})
-		if errPrep != nil {
-			t.Fatalf("prepareCodexWebsocketStream() error = %v", errPrep)
-		}
-		assertExpandedAndNativePreserved(t, prepared.clientBody)
-
+	t.Run("CountTokens expands CPA capsule", func(t *testing.T) {
+		auth := codexTestAuth("http://127.0.0.1:1")
 		executor := NewCodexExecutor(&config.Config{})
 		withoutCapsulePayload := `{"model":"gpt-6.1-sol","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"continue on GPT"}]}]}`
 		baseCountResp, errBaseCount := executor.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
@@ -635,12 +623,8 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 
 		assertBadRequest := func(t *testing.T, name string, err error) {
 			t.Helper()
-			if err == nil {
-				t.Fatalf("%s with damaged capsule succeeded, want 400 error", name)
-			}
-			var se statusErr
-			if statusCode := err.(interface{ StatusCode() int }).StatusCode(); statusCode != http.StatusBadRequest {
-				t.Fatalf("%s status = %d (%v), want %d", name, statusCode, se, http.StatusBadRequest)
+			if status := clienterror.HTTPStatusFromError(err); status != http.StatusBadRequest {
+				t.Fatalf("%s status = %d (%v), want 400", name, status, err)
 			}
 		}
 
@@ -678,7 +662,7 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 		}
 	})
 
-	t.Run("websocket wire frames and duplex follow-up frames expand CPA capsule before PayloadFinalizer", func(t *testing.T) {
+	t.Run("WebSocket create and steer expand each capsule once before payload rules", func(t *testing.T) {
 		receivedFrames := make(chan []byte, 4)
 		serverDone := make(chan struct{})
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -710,7 +694,7 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":"r1"}}`))
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"r1","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}`))
 
-			// 3. Duplex follow-up response.create (Wait for damaged steer to abort before reaching upstream)
+			// The damaged steer should end the turn locally.
 			_, third, errRead := conn.ReadMessage()
 			if errRead == nil {
 				receivedFrames <- third
@@ -746,6 +730,7 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 		inputCh := make(chan cliproxyexecutor.WebsocketInput, 4)
 		ctx = cliproxyexecutor.WithWebsocketInput(cliproxyexecutor.WithDownstreamWebsocket(ctx), inputCh)
 
+		expansions := make(map[string]int)
 		streamRes, errStream := wsExec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
 			Model:   "gpt-6.1-sol",
 			Payload: []byte(mixedPayload),
@@ -754,6 +739,7 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 			OriginalRequest: []byte(mixedPayload),
 			Stream:          true,
 			Metadata:        map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "duplex-compact-session"},
+			CompactionHooks: recordExpansions(expansions),
 		})
 		if errStream != nil {
 			t.Fatalf("wsExec.ExecuteStream() error = %v", errStream)
@@ -768,11 +754,11 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 			`{"id":"cmp_ag_compact_bad","type":"compaction","encrypted_content":"cpa-ag-compact-v1:corrupted"}` +
 			`]}`
 
-		sawStreamErr := false
+		var streamErr error
 		for chunk := range streamRes.Chunks {
 			if chunk.Err != nil {
-				sawStreamErr = true
-				break
+				streamErr = chunk.Err
+				continue
 			}
 			evType := ojson.GetBytes(chunk.Payload, "type").String()
 			switch evType {
@@ -782,8 +768,16 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 				inputCh <- cliproxyexecutor.WebsocketInput{Payload: []byte(badSteerPayload)}
 			}
 		}
-		if !sawStreamErr {
-			t.Fatal("expected stream error when duplex response.steer carries damaged CPA capsule")
+		if clienterror.HTTPStatusFromError(streamErr) != http.StatusBadRequest {
+			t.Fatalf("damaged steer error = %v, want 400", streamErr)
+		}
+		wantExpansions := map[string]int{
+			"cmp_ag_compact_1": 1, "cmp_native_1": 1,
+			"cmp_ag_compact_2": 1, "cmp_native_2": 1,
+			"cmp_ag_compact_bad": 1,
+		}
+		if !maps.Equal(expansions, wantExpansions) {
+			t.Fatalf("expansion calls = %v, want %v", expansions, wantExpansions)
 		}
 		cancel()
 		<-serverDone
@@ -797,22 +791,8 @@ func TestCodexExecutorExpandsRecognizedCPACompactionCapsules_Issue7118(t *testin
 			t.Fatalf("upstream received %d websocket frames, want 2 (initial create + valid steer; damaged steer must be rejected locally)", len(frames))
 		}
 		for idx, frame := range frames {
-			if bytes.Contains(frame, []byte("cpa-ag-compact-v1:")) || bytes.Contains(frame, []byte("cmp_ag_compact_")) {
-				t.Fatalf("frame[%d] leaked CPA compaction capsule: %s", idx, frame)
-			}
-			input := ojson.GetBytes(frame, "input").Array()
-			if len(input) != 3 {
-				t.Fatalf("frame[%d] input len = %d, want 3; frame=%s", idx, len(input), frame)
-			}
-			if input[0].Get("type").String() != "message" || input[0].Get("role").String() != "developer" {
-				t.Fatalf("frame[%d] input[0] = %s, want developer message", idx, input[0].Raw)
-			}
-			// Verify PayloadFinalizer ran after capsule expansion and overrode input.0.content.0.text.
-			if gotText := input[0].Get("content.0.text").String(); gotText != "User rule override after CPA expansion" {
-				t.Fatalf("frame[%d] input[0].content.0.text = %q, want %q (PayloadFinalizer must run after capsule expansion)", idx, gotText, "User rule override after CPA expansion")
-			}
-			if input[1].Get("type").String() != "compaction" || input[1].Get("encrypted_content").String() != "gAAAAABnative-openai-compaction" {
-				t.Fatalf("frame[%d] native compaction item not preserved at input[1]: %s", idx, input[1].Raw)
+			if got := expandedText(t, frame); got != "User rule override after CPA expansion" {
+				t.Fatalf("frame[%d] expanded text = %q, want the configured override", idx, got)
 			}
 		}
 	})
@@ -1218,8 +1198,8 @@ func TestCodexExecutor_IsCompatCompactionValidationAndUsage_Issue7406(t *testing
 	}
 	wsCtx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
 	_, errWSInc := wsExecutor.ExecuteStream(wsCtx, auth, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash", Payload: incTrigger}, opts)
-	if !cliproxyexecutor.IsUpstreamWebsocketTurnError(errWSInc) {
-		t.Fatalf("expected UpstreamWebsocketTurnError on websocket incremental trigger, got %v", errWSInc)
+	if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(errWSInc) {
+		t.Fatalf("expected replay-required error on websocket incremental trigger, got %v", errWSInc)
 	}
 
 	// 2. Empty conversation input (only compaction_trigger + additional_tools) must fail closed.
@@ -1233,8 +1213,8 @@ func TestCodexExecutor_IsCompatCompactionValidationAndUsage_Issue7406(t *testing
 	if _, err := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash", Payload: synthCont}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: synthCont}); err == nil {
 		t.Fatal("expected synthetic previous_response_id on HTTP Execute to fail")
 	}
-	if _, err := wsExecutor.ExecuteStream(wsCtx, auth, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash", Payload: synthCont}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: synthCont}); !cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
-		t.Fatalf("expected UpstreamWebsocketTurnError for synthetic previous_response_id on WS, got %v", err)
+	if _, err := wsExecutor.ExecuteStream(wsCtx, auth, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash", Payload: synthCont}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: synthCont}); !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(err) {
+		t.Fatalf("expected replay-required error for synthetic previous_response_id on WS, got %v", err)
 	}
 	if upstreamHits != 0 {
 		t.Fatalf("upstreamHits = %d, want 0 for rejected validation cases", upstreamHits)
@@ -1506,7 +1486,8 @@ func TestCodexExecutor_IsCompatCompactionDuplexSession_Issue7406(t *testing.T) {
 		SourceFormat:   sdktranslator.FormatOpenAIResponse,
 		ResponseFormat: sdktranslator.FormatOpenAIResponse,
 		Stream:         true,
-		Metadata:       map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessID},
+		Headers:        http.Header{"Session-Id": {sessID}},
+		Metadata:       map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessID, cliproxyexecutor.CallerScopeMetadataKey: t.Name()},
 	})
 	if errStream != nil {
 		t.Fatalf("ExecuteStream(turn1) error = %v", errStream)
@@ -1597,6 +1578,13 @@ func TestCodexExecutor_IsCompatCompactionDuplexSession_Issue7406(t *testing.T) {
 		if ev.Get("status").Int() != http.StatusBadRequest || ev.Get("error.event_id").String() != "invalid-input" {
 			t.Fatalf("input %s: expected correlated 400, got %s", invalid, ev.Raw)
 		}
+	}
+
+	// A local summary has no upstream parent for a managed continuation.
+	inputCh <- cliproxyexecutor.WebsocketInput{Payload: []byte(`{"type":"response.append","event_id":"managed-append","instructions":"baseline","client_metadata":{"cpa_session_instructions":"start"},"input":"next"}`)}
+	managedEvent := readNextEvent("error", "response.completed")
+	if managedEvent.Get("status").Int() != http.StatusConflict || managedEvent.Get("error.code").String() != "previous_response_not_found" || managedEvent.Get("error.event_id").String() != "managed-append" {
+		t.Fatalf("managed append to local summary: %s", managedEvent.Raw)
 	}
 
 	// 3. response.append without instructions or previous_response_id inherits INSTRUCTIONS_B (not initial Keep concise.) and rewrites to expanded root response.create.
@@ -1736,20 +1724,18 @@ func TestCodexExecutor_IsCompatCompactionDuplexEOFCancelsHTTP_Issue7406(t *testi
 		t.Fatal("upstream WS EOF did not cancel in-flight duplex HTTP compaction")
 	}
 
-	var gotTurnErr *cliproxyexecutor.UpstreamWebsocketTurnError
+	var connectionErr *codexDuplexConnectionError
 	for chunk := range streamRes.Chunks {
 		if chunk.Err != nil {
-			if uErr, ok := chunk.Err.(*cliproxyexecutor.UpstreamWebsocketTurnError); ok {
-				gotTurnErr = uErr
+			if !errors.As(chunk.Err, &connectionErr) {
+				t.Fatalf("expected request-scoped connection error, got %v", chunk.Err)
 			}
 		}
 	}
-	if gotTurnErr == nil {
-		t.Fatal("expected UpstreamWebsocketTurnError on duplex WS EOF during compaction")
+	if connectionErr == nil {
+		t.Fatal("expected connection failure on duplex WS EOF during compaction")
 	}
-	if len(gotTurnErr.Abandoned) != 1 || gotTurnErr.Abandoned[0].EventID != "ev_compact_eof" || !gotTurnErr.Abandoned[0].NotSent {
-		t.Fatalf("expected correlated NotSent abandoned error for ev_compact_eof, got idle=%t abandoned=%+v", gotTurnErr.Idle, gotTurnErr.Abandoned)
-	}
+
 }
 
 func TestCodexExecutor_IsCompatCompactionDuplexDeliveryOrder_Issue7406(t *testing.T) {

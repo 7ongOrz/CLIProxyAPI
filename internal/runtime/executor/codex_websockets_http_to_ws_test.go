@@ -461,8 +461,8 @@ func TestCodexAutoExecutorHTTPToWebsocketsCrossProtocolOpenAIChat(t *testing.T) 
 				if got := ojson.GetBytesNoCopy(raw, "prompt_cache_key").String(); got != want {
 					t.Errorf("prompt_cache_key = %q, want %q", got, want)
 				}
-				if got := headers.Get("Session_id"); got != want {
-					t.Errorf("Session_id = %q, want %q", got, want)
+				if got := headers.Get("Session-Id"); got != want {
+					t.Errorf("Session-Id = %q, want %q", got, want)
 				}
 				return standardCodexWSFrames("chat-via-ws")
 			}, 0, nil)

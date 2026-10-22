@@ -10,9 +10,11 @@ import (
 	"net/url"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -402,7 +404,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 				errMsg := executionErrorMessage(chunk.Err)
 				completionOutcome = pluginapi.RequestCompletionFailed
 				completionStatus = errMsg.StatusCode
-				completionErr = chunk.Err
+				completionErr = errMsg.Error
 				select {
 				case errChan <- errMsg:
 				case <-done:
@@ -485,6 +487,9 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 				if len(historyPayload) > 0 {
 					historyChunks = appendStreamInterceptorHistory(historyChunks, historyPayload)
 				}
+				if responseProtocol == "openai-response" && openAIResponseStreamCompleted(payload) {
+					return
+				}
 			case <-done:
 				completionOutcome = pluginapi.RequestCompletionCanceled
 				completionStatus = 0
@@ -515,6 +520,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 	}
 	responseProtocol := modelExecutionResponseProtocol(entryProtocol, exitProtocol)
+	singleResponseStream := coreexecutor.WebsocketInputFromContext(ctx) == nil || !coreexecutor.DownstreamWebsocket(ctx)
 	if errMsg := validateForcedProviderRoute(entryProtocol, execOptions, routeDecision); errMsg != nil {
 		errChan := make(chan *interfaces.ErrorMessage, 1)
 		errChan <- errMsg
@@ -793,6 +799,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	var bootstrapHistoryChunks [][]byte
 	var bootstrapStreamErr error
 	var bootstrapErr *interfaces.ErrorMessage
+	bootstrapResultStatusCode := 0
 	readInitialStreamChunks := func() {
 		for {
 			chunk, ok, canceled := nextStreamChunk(ctx, nil, nil, chunks)
@@ -808,6 +815,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if chunk.Err != nil {
 				bootstrapStreamErr = chunk.Err
 				return
+			}
+			if chunk.ResultStatusCode > 0 {
+				bootstrapResultStatusCode = chunk.ResultStatusCode
 			}
 			if len(chunk.Payload) == 0 {
 				continue
@@ -826,7 +836,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 
 	bootstrapEligible := func(err error) bool {
-		if coreauth.IsContinuityTerminatedError(err) ||
+		if coreauth.IsContinuityTerminatedError(err) || coreexecutor.IsUpstreamWebsocketTurnError(err) ||
 			coreauth.IsRequestStopError(err) ||
 			coreauth.IsTOSViolationError(err) ||
 			coreauth.IsTerminalAuthError(err) ||
@@ -899,6 +909,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		streamClosedBeforeRead = false
 		bootstrapStreamErr = nil
 		bootstrapPayload = nil
+		bootstrapResultStatusCode = 0
 		bootstrapChunkIndex = 0
 		bootstrapHistoryChunks = nil
 		if responseSSEValidator != nil {
@@ -963,6 +974,16 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				return true
 			}
 		}
+		markCanceled := func() {
+			if completionOutcome != pluginapi.RequestCompletionSucceeded {
+				return
+			}
+			completionOutcome = pluginapi.RequestCompletionCanceled
+			completionStatus = 0
+			if ctx != nil {
+				completionErr = ctx.Err()
+			}
+		}
 
 		if bootstrapErr != nil {
 			completionOutcome = pluginapi.RequestCompletionFailed
@@ -974,30 +995,30 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			_ = sendErr(bootstrapErr)
 			return
 		}
+		if bootstrapResultStatusCode > 0 {
+			completionOutcome = pluginapi.RequestCompletionFailed
+			completionStatus = bootstrapResultStatusCode
+			completionErr = fmt.Errorf("provider stream failed with status %d", bootstrapResultStatusCode)
+		}
 
 		chunkIndex := bootstrapChunkIndex
 		historyChunks := bootstrapHistoryChunks
 		if bootstrapPayload != nil {
 			if okSendData := sendData(bootstrapPayload); !okSendData {
-				completionOutcome = pluginapi.RequestCompletionCanceled
-				completionStatus = 0
-				if ctx != nil {
-					completionErr = ctx.Err()
-				}
+				markCanceled()
 				return
 			}
 			if streamInterceptorsActive && streamChunkPayloadIncludesHistory(interceptorHost) {
 				historyChunks = appendStreamInterceptorHistory(historyChunks, bootstrapPayload)
 			}
+			if singleResponseStream && responseProtocol == "openai-response" && openAIResponseStreamCompleted(bootstrapPayload) {
+				return
+			}
 		}
 		for {
 			chunk, ok, canceled := nextStreamChunk(ctx, nil, &streamClosedBeforeRead, chunks)
 			if canceled {
-				completionOutcome = pluginapi.RequestCompletionCanceled
-				completionStatus = 0
-				if ctx != nil {
-					completionErr = ctx.Err()
-				}
+				markCanceled()
 				return
 			}
 			if !ok {
@@ -1020,6 +1041,11 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				_ = sendErr(errMsg)
 				return
 			}
+			if chunk.ResultStatusCode > 0 {
+				completionOutcome = pluginapi.RequestCompletionFailed
+				completionStatus = chunk.ResultStatusCode
+				completionErr = fmt.Errorf("provider stream failed with status %d", chunk.ResultStatusCode)
+			}
 			if len(chunk.Payload) == 0 {
 				continue
 			}
@@ -1035,25 +1061,38 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				continue
 			}
 			if okSendData := sendData(payload); !okSendData {
-				completionOutcome = pluginapi.RequestCompletionCanceled
-				completionStatus = 0
-				if ctx != nil {
-					completionErr = ctx.Err()
-				}
+				markCanceled()
 				return
 			}
 			if streamInterceptorsActive && streamChunkPayloadIncludesHistory(interceptorHost) {
 				historyChunks = appendStreamInterceptorHistory(historyChunks, payload)
+			}
+			if singleResponseStream && responseProtocol == "openai-response" && openAIResponseStreamCompleted(payload) {
+				return
 			}
 		}
 	}()
 	return dataChan, upstreamHeaders, errChan
 }
 
+func openAIResponseStreamCompleted(chunk []byte) bool {
+	for frame := range bytes.SplitSeq(chunk, []byte("\n\n")) {
+		payload, hasData := sseJSONValidationDataPayload(frame)
+		if !hasData && json.Valid(frame) {
+			payload = frame
+		}
+		eventType := ojson.GetBytesNoCopy(payload, "type").String()
+		if eventType == "response.completed" || eventType == "response.done" {
+			return true
+		}
+	}
+	return false
+}
+
 type sseJSONValidationState struct {
-	pending        []byte
-	pendingErr     error
-	prevEndsWithCR bool
+	pending    []byte
+	pendingErr error
+	endings    util.SSELineEndings
 }
 
 func (s *sseJSONValidationState) AddChunk(chunk []byte) ([]byte, error) {
@@ -1062,27 +1101,9 @@ func (s *sseJSONValidationState) AddChunk(chunk []byte) ([]byte, error) {
 		s.pendingErr = nil
 		return nil, errPending
 	}
+	chunk = s.endings.Normalize(s.pending, chunk)
 	if len(chunk) == 0 {
 		return nil, nil
-	}
-	if s.prevEndsWithCR {
-		if chunk[0] == '\n' {
-			chunk = chunk[1:]
-		}
-		s.prevEndsWithCR = false
-	}
-	if len(chunk) == 0 {
-		return nil, nil
-	}
-	endsWithCR := chunk[len(chunk)-1] == '\r'
-	chunk = bytes.ReplaceAll(chunk, []byte("\r\n"), []byte("\n"))
-	chunk = bytes.ReplaceAll(chunk, []byte("\r"), []byte("\n"))
-	s.prevEndsWithCR = endsWithCR
-	if len(s.pending) > 0 && !bytes.HasSuffix(s.pending, []byte("\n")) && !bytes.HasPrefix(chunk, []byte("\n")) {
-		first := bytes.TrimSpace(bytes.SplitN(chunk, []byte("\n"), 2)[0])
-		if bytes.HasPrefix(first, []byte("data:")) || bytes.HasPrefix(first, []byte("event:")) {
-			s.pending = append(s.pending, '\n')
-		}
 	}
 	s.pending = append(s.pending, chunk...)
 
@@ -1111,6 +1132,10 @@ func (s *sseJSONValidationState) AddChunk(chunk []byte) ([]byte, error) {
 		s.pending = s.pending[:0]
 		return output, nil
 	}
+	tail := bytes.TrimSpace(s.pending[bytes.LastIndexByte(s.pending, '\n')+1:])
+	if util.SSELineNeedsContinuation(tail) {
+		return output, nil
+	}
 	payload, found := sseJSONValidationDataPayload(s.pending)
 	payload = bytes.TrimSpace(payload)
 	if !found || len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) || json.Valid(payload) {
@@ -1121,7 +1146,7 @@ func (s *sseJSONValidationState) AddChunk(chunk []byte) ([]byte, error) {
 }
 
 func (s *sseJSONValidationState) Finish() error {
-	s.prevEndsWithCR = false
+	s.endings = util.SSELineEndings{}
 	if s.pendingErr != nil {
 		errPending := s.pendingErr
 		s.pendingErr = nil
@@ -1166,14 +1191,6 @@ func validateSSEFrameDataJSON(frame []byte) error {
 		preview = preview[:max]
 	}
 	return fmt.Errorf("invalid SSE data JSON (len=%d): %q", len(payload), preview)
-}
-
-func validateSSEDataJSON(chunk []byte) error {
-	state := &sseJSONValidationState{}
-	if _, errAdd := state.AddChunk(chunk); errAdd != nil {
-		return errAdd
-	}
-	return state.Finish()
 }
 
 // streamDeliveryCompletion reconciles execution cleanup with the HTTP outcome.

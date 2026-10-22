@@ -131,14 +131,14 @@ func TestResponsesWebsocketExplicitOpenAICompatAutoModel(t *testing.T) {
 
 	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
 
-	availAuths, modelKey := h.responsesWebsocketAvailableAuthsForModel("auto")
+	availAuths, modelKey := h.responsesWebsocketAvailableAuthsForModel(context.Background(), "auto")
 	if modelKey != "auto" {
 		t.Fatalf("responsesWebsocketAvailableAuthsForModel(auto) modelKey = %q, want %q", modelKey, "auto")
 	}
 	if len(availAuths) != 1 || availAuths[0].ID != compatAuthID {
 		t.Fatalf("responsesWebsocketAvailableAuthsForModel(auto) auths = %v, want [%s]", availAuths, compatAuthID)
 	}
-	if h.responsesWebsocketUsesUpstreamWebsocketPassthrough("auto") {
+	if h.responsesWebsocketUsesUpstreamWebsocketPassthrough(context.Background(), "auto") {
 		t.Fatal("responsesWebsocketUsesUpstreamWebsocketPassthrough(auto) = true, want false for openai-compatibility")
 	}
 
@@ -257,7 +257,7 @@ func TestResponsesWebsocketExactSuffixedAutoModel(t *testing.T) {
 
 	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
 
-	availAuths, modelKey := h.responsesWebsocketAvailableAuthsForModel("auto(medium)")
+	availAuths, modelKey := h.responsesWebsocketAvailableAuthsForModel(context.Background(), "auto(medium)")
 	if modelKey != "auto(medium)" {
 		t.Fatalf("responsesWebsocketAvailableAuthsForModel(auto(medium)) modelKey = %q, want %q", modelKey, "auto(medium)")
 	}

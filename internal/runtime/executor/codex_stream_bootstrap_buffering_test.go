@@ -47,12 +47,12 @@ func codexTestAuth(baseURL string) *cliproxyauth.Auth {
 
 func codexTestRequest() (cliproxyexecutor.Request, cliproxyexecutor.Options) {
 	return cliproxyexecutor.Request{
-			Model:   "gpt-5.6-terra",
-			Payload: []byte(`{"model":"gpt-5.6-terra","input":"hello"}`),
-		}, cliproxyexecutor.Options{
-			SourceFormat: sdktranslator.FromString("openai-response"),
-			Stream:       true,
-		}
+		Model:   "gpt-5.6-terra",
+		Payload: []byte(`{"model":"gpt-5.6-terra","input":"hello"}`),
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("openai-response"),
+		Stream:       true,
+	}
 }
 
 // codexSSEServer streams the supplied event payloads as an HTTP 200 SSE response.
@@ -93,11 +93,11 @@ func codexWebsocketServer(t *testing.T, frames ...string) *httptest.Server {
 
 func codexWebsocketRequest() (cliproxyexecutor.Request, cliproxyexecutor.Options) {
 	return cliproxyexecutor.Request{
-			Model:   "gpt-5.6-terra",
-			Payload: []byte(`{"model":"gpt-5.6-terra","input":[{"type":"message","role":"user","content":"hello"}]}`),
-		}, cliproxyexecutor.Options{
-			SourceFormat: sdktranslator.FromString("openai-response"),
-		}
+		Model:   "gpt-5.6-terra",
+		Payload: []byte(`{"model":"gpt-5.6-terra","input":[{"type":"message","role":"user","content":"hello"}]}`),
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("openai-response"),
+	}
 }
 
 // drainChunks collects every payload and the first error from a stream result.
@@ -116,42 +116,38 @@ func drainChunks(result *cliproxyexecutor.StreamResult) (string, error) {
 	return string(bytes.Join(payloads, []byte("\n"))), streamErr
 }
 
-// An overload rejection smuggled into an HTTP 200 stream must fail the whole attempt before any
-// downstream chunk escapes, so the conductor can retry on another credential. A nil StreamResult
-// is the invariant: with no channel there is no way for the buffered handshake to reach the client.
-func TestCodexExecutor_BootstrapBuffering_OverloadFailsAttemptWithoutLeakingHandshake(t *testing.T) {
-	server := codexSSEServer(codexCreatedEvent, codexInProgressEvent, codexOverloadEvent)
-	defer server.Close()
-
-	req, opts := codexTestRequest()
-	result, err := NewCodexExecutor(codexBufferingConfig(true)).ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
-
-	if err == nil {
-		t.Fatal("expected ExecuteStream to fail the attempt on an overload rejection")
-	}
-	if result != nil {
-		t.Fatal("expected nil result so no buffered handshake chunk can reach the client")
-	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("status code = %d, want %d (upstream hides 503 behind HTTP 200)", got, http.StatusServiceUnavailable)
-	}
-}
-
-func TestCodexExecutor_BootstrapBuffering_CapacityFailsAttemptWithoutLeakingHandshake(t *testing.T) {
-	server := codexSSEServer(codexCreatedEvent, codexInProgressEvent, codexCapacityEvent)
-	defer server.Close()
-
-	req, opts := codexTestRequest()
-	result, err := NewCodexExecutor(codexBufferingConfig(true)).ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
-
-	if err == nil {
-		t.Fatal("expected ExecuteStream to fail the attempt on a capacity rejection")
-	}
-	if result != nil {
-		t.Fatal("expected nil result so no buffered handshake chunk can reach the client")
-	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
-		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
+func TestCodexBootstrapFailureStatusBeforeOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, event string
+		status      int
+	}{
+		{"overload", codexOverloadEvent, http.StatusServiceUnavailable},
+		{"capacity", codexCapacityEvent, http.StatusTooManyRequests},
+		{"rate limit", `{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"too many requests"}}`, http.StatusTooManyRequests},
+	} {
+		check := func(t *testing.T, result *cliproxyexecutor.StreamResult, err error) {
+			t.Helper()
+			if result != nil || err == nil {
+				t.Fatalf("expected the attempt to fail before releasing the handshake, got result=%v err=%v", result, err)
+			}
+			if got := statusCodeFromTestError(t, err); got != tc.status {
+				t.Fatalf("status = %d, want %d", got, tc.status)
+			}
+		}
+		t.Run(tc.name+"/SSE", func(t *testing.T) {
+			server := codexSSEServer(codexCreatedEvent, codexInProgressEvent, tc.event)
+			defer server.Close()
+			req, opts := codexTestRequest()
+			result, err := NewCodexExecutor(codexBufferingConfig(true)).ExecuteStream(t.Context(), codexTestAuth(server.URL), req, opts)
+			check(t, result, err)
+		})
+		t.Run(tc.name+"/WebSocket", func(t *testing.T) {
+			server := codexWebsocketServer(t, codexCreatedEvent, codexInProgressEvent, tc.event)
+			defer server.Close()
+			req, opts := codexWebsocketRequest()
+			result, err := NewCodexWebsocketsExecutor(codexBufferingConfig(true)).ExecuteStream(t.Context(), codexTestAuth(server.URL), req, opts)
+			check(t, result, err)
+		})
 	}
 }
 
@@ -427,34 +423,24 @@ func TestCodexExecutor_BootstrapBuffering_InStreamDeliveryNeedsRenderedFrames(t 
 	}
 }
 
-// An empty response.incomplete is not an overload rejection, so it keeps its in-stream delivery:
-// the buffered frames are flushed and the error arrives as a chunk rather than burning another
-// credential. The websocket executor already routes this condition that way; both transports agree
-// on it. A truncated stream is deliberately left alone - both transports fail that one over.
-func TestCodexExecutor_BootstrapBuffering_NonOverloadTerminalStaysInStream(t *testing.T) {
-	cases := []struct{ name, tail string }{
-		{"empty incomplete", `{"type":"response.incomplete","response":{"id":"resp_1","output":[],"usage":{"input_tokens":1,"output_tokens":0,"total_tokens":1}}}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			server := codexSSEServer(codexCreatedEvent, codexInProgressEvent, codexOutputAddedEvent, tc.tail)
+func TestCodexResponsesStreamPreservesIncomplete(t *testing.T) {
+	const terminal = `{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":1,"output_tokens":0,"total_tokens":1}}}`
+	for _, buffering := range []bool{false, true} {
+		t.Run(fmt.Sprintf("buffering=%t", buffering), func(t *testing.T) {
+			server := codexSSEServer(codexCreatedEvent, codexInProgressEvent, codexOutputAddedEvent, terminal)
 			defer server.Close()
-
 			req, opts := codexTestRequest()
-			result, err := NewCodexExecutor(codexBufferingConfig(true)).ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
-
+			result, err := NewCodexExecutor(codexBufferingConfig(buffering)).ExecuteStream(t.Context(), codexTestAuth(server.URL), req, opts)
 			if err != nil {
-				t.Fatalf("a non-overload terminal failure must not fail the attempt over: %v", err)
+				t.Fatal(err)
 			}
-			if result == nil {
-				t.Fatal("expected a stream result carrying the buffered frames and the error")
+			combined, err := drainChunks(result)
+			if err != nil {
+				t.Fatal(err)
 			}
-			combined, streamErr := drainChunks(result)
-			if streamErr == nil {
-				t.Fatal("expected the failure to arrive as an in-stream chunk error")
-			}
-			if !strings.Contains(combined, `"type":"response.created"`) {
-				t.Fatalf("buffered frames must be flushed before the in-stream error: %s", combined)
+			if !strings.Contains(combined, `"type":"response.created"`) || !strings.Contains(combined, `"type":"response.incomplete"`) ||
+				!strings.Contains(combined, `"reason":"max_output_tokens"`) {
+				t.Fatalf("expected the response lifecycle and original incomplete reason, got %s", combined)
 			}
 		})
 	}
@@ -1050,24 +1036,6 @@ func TestCodexExecutor_BootstrapBuffering_ContextCancelDuringBootstrap(t *testin
 	}
 }
 
-func TestCodexWebsocketsExecutor_BootstrapBuffering_OverloadFailsAttempt(t *testing.T) {
-	server := codexWebsocketServer(t, codexCreatedEvent, codexInProgressEvent, codexOverloadEvent)
-	defer server.Close()
-
-	req, opts := codexWebsocketRequest()
-	result, err := NewCodexWebsocketsExecutor(codexBufferingConfig(true)).ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
-
-	if err == nil {
-		t.Fatal("expected ExecuteStream to fail the attempt on a websocket overload rejection")
-	}
-	if result != nil {
-		t.Fatal("expected nil result so no buffered handshake frame can reach the client")
-	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("status code = %d, want %d", got, http.StatusServiceUnavailable)
-	}
-}
-
 // Captured from upstream on 2026-10-21: created, in_progress, a prompt-moderation response.metadata
 // frame, then server_is_overloaded. Nothing generated has been produced, so the attempt must fail over.
 const codexModerationMetadataEvent = `{"type":"response.metadata","response_id":"resp_1","sequence_number":2,"metadata":{"openai_chatgpt_moderation_metadata":{"prompt":{"omnimod":{"protection_type":"omnimod"}}}}}`
@@ -1105,24 +1073,6 @@ func TestCodexWebsocketsExecutor_BootstrapBuffering_OverloadAfterModerationMetad
 	}
 	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
 		t.Fatalf("status code = %d, want %d", got, http.StatusServiceUnavailable)
-	}
-}
-
-func TestCodexWebsocketsExecutor_BootstrapBuffering_CapacityFailsAttempt(t *testing.T) {
-	server := codexWebsocketServer(t, codexCreatedEvent, codexInProgressEvent, codexCapacityEvent)
-	defer server.Close()
-
-	req, opts := codexWebsocketRequest()
-	result, err := NewCodexWebsocketsExecutor(codexBufferingConfig(true)).ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
-
-	if err == nil {
-		t.Fatal("expected ExecuteStream to fail the attempt on a websocket capacity rejection")
-	}
-	if result != nil {
-		t.Fatal("expected nil result so no buffered frame can reach the client")
-	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
-		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
 	}
 }
 
@@ -1174,6 +1124,29 @@ func TestCodexWebsocketsExecutor_BootstrapBuffering_NonOverloadStaysInStream(t *
 	}
 	if !strings.Contains(combined, `"type":"response.created"`) {
 		t.Fatalf("buffered handshake must be flushed before the in-stream error: %s", combined)
+	}
+}
+
+func TestCodexWebsocketsExecutor_BootstrapBuffering_StatusRequestFaultStaysInStream(t *testing.T) {
+	statusError := `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"invalid_value","message":"Invalid input."}}`
+	server := codexWebsocketServer(t, codexCreatedEvent, codexInProgressEvent, statusError)
+	defer server.Close()
+
+	req, opts := codexWebsocketRequest()
+	result, err := NewCodexWebsocketsExecutor(codexBufferingConfig(true)).ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
+
+	if err != nil {
+		t.Fatalf("request fault must stay in-stream: %v", err)
+	}
+	combined, streamErr := drainChunks(result)
+	if streamErr == nil {
+		t.Fatal("expected the request fault as an in-stream error")
+	}
+	if !strings.Contains(combined, "response.created") {
+		t.Fatalf("buffered handshake must precede the request fault: %s", combined)
+	}
+	if got := statusCodeFromTestError(t, streamErr); got != http.StatusBadRequest {
+		t.Fatalf("status code = %d, want %d", got, http.StatusBadRequest)
 	}
 }
 
@@ -1273,6 +1246,9 @@ func TestIsCodexOverloadBootstrapFailureRejectsRequestFaults(t *testing.T) {
 	if !isCodexOverloadBootstrapFailure([]byte(capacityErrorShort)) {
 		t.Fatal("short model capacity error should be eligible for bootstrap failover")
 	}
+	if !isCodexOverloadBootstrapFailure([]byte(`{"error":{"code":"slow_down"}}`)) {
+		t.Fatal("slow down rejections should be eligible for bootstrap failover")
+	}
 }
 
 // codexWebsocketServerHoldingConnection behaves like codexWebsocketServer but keeps the upstream
@@ -1353,6 +1329,33 @@ func TestCodexWebsocketsExecutor_BootstrapOverload_DoesNotNotifyDownstreamDiscon
 	}
 }
 
+func TestCodexWebsocketsExecutor_BootstrapReadResetRequiresTranscriptReplay(t *testing.T) {
+	server := codexWebsocketServer(t)
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(codexBufferingConfig(true))
+	exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+
+	const sessionID = "bootstrap-read-reset-session"
+	req, opts := codexWebsocketRequest()
+	opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID}
+	_, err := exec.ExecuteStream(
+		cliproxyexecutor.WithDownstreamWebsocket(context.Background()),
+		codexTestAuth(server.URL),
+		req,
+		opts,
+	)
+	if err == nil {
+		t.Fatal("expected a transcript-replay error")
+	}
+	if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(err) {
+		t.Fatalf("ExecuteStream() error = %v, want transcript-replay marker", err)
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation = %d, want 1", got)
+	}
+}
+
 // A non-overload terminal failure is delivered in-stream and genuinely ends the session, so it
 // must keep signalling the disconnect exactly as it did before buffering existed.
 func TestCodexWebsocketsExecutor_BootstrapNonOverload_StillNotifiesDownstreamDisconnect(t *testing.T) {
@@ -1363,6 +1366,18 @@ func TestCodexWebsocketsExecutor_BootstrapNonOverload_StillNotifiesDownstreamDis
 	}
 	if !notified {
 		t.Fatal("a terminal failure that is delivered in-stream must still signal the downstream disconnect")
+	}
+}
+
+func setCodexBootstrapNowForTest(fn func() time.Time) func() {
+	codexBootstrapNowMu.Lock()
+	orig := codexBootstrapNow
+	codexBootstrapNow = fn
+	codexBootstrapNowMu.Unlock()
+	return func() {
+		codexBootstrapNowMu.Lock()
+		codexBootstrapNow = orig
+		codexBootstrapNowMu.Unlock()
 	}
 }
 
@@ -1789,11 +1804,9 @@ func TestCodexWebsocketsExecutor_BootstrapBuffering_StatusBearingErrorAfterTimeo
 	}
 }
 
-// The downstream handler closes the client connection as soon as the executor publishes an
-// upstream disconnect, which cancels the request context. When an upstream error arrives after
-// the stream has already emitted payload chunks, the error chunk must still reach the conductor
-// before the disconnect notification fires (issue 6503).
-func TestCodexWebsocketsExecutor_UnbufferedUpstreamErrorIsDeliveredBeforeDisconnectNotify(t *testing.T) {
+// Quota failures release the upstream connection while preserving the error for the
+// conductor and handler to finish the active response.
+func TestCodexWebsocketsExecutor_StartedStreamQuotaErrorPreservesDelivery(t *testing.T) {
 	frames := map[string]string{
 		"error frame":     `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":600}}`,
 		"response.failed": `{"type":"response.failed","response":{"error":{"type":"usage_limit_reached","status_code":429,"message":"The usage limit has been reached","resets_in_seconds":600}}}`,
@@ -1812,26 +1825,13 @@ func TestCodexWebsocketsExecutor_UnbufferedUpstreamErrorIsDeliveredBeforeDisconn
 				t.Fatal("expected a disconnect channel")
 			}
 
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			canceled := make(chan struct{})
-			go func() {
-				<-disconnectCh
-				cancel()
-				close(canceled)
-			}()
+			ctx := context.Background()
 
 			req, opts := codexWebsocketRequest()
 			opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID}
 			result, err := exec.ExecuteStream(ctx, codexTestAuth(server.URL), req, opts)
 			if err != nil {
 				t.Fatalf("ExecuteStream() error = %v", err)
-			}
-
-			// Give a premature disconnect notification time to cancel the context before the error is read.
-			select {
-			case <-canceled:
-			case <-time.After(200 * time.Millisecond):
 			}
 
 			var streamErr error
@@ -1846,10 +1846,17 @@ func TestCodexWebsocketsExecutor_UnbufferedUpstreamErrorIsDeliveredBeforeDisconn
 			if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
 				t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
 			}
+			session := exec.getOrCreateSession(sessionID)
+			session.connMu.Lock()
+			connectionReleased := session.conn == nil
+			session.connMu.Unlock()
+			if !connectionReleased {
+				t.Fatal("quota failure kept the upstream connection")
+			}
 			select {
-			case <-canceled:
-			case <-time.After(5 * time.Second):
-				t.Fatal("downstream disconnect was never signalled after the error was delivered")
+			case disconnectErr := <-disconnectCh:
+				t.Fatalf("quota failure interrupted downstream error delivery: %v", disconnectErr)
+			default:
 			}
 		})
 	}
@@ -2123,7 +2130,7 @@ func TestCodexSubscriptionSharingUsageLimitBootstrapFailover(t *testing.T) {
 		}
 	})
 
-	t.Run("ws_timeout_after_buffered_preamble_delivers_error_before_disconnect_notify", func(t *testing.T) {
+	t.Run("ws_timeout_after_buffered_preamble_preserves_terminal_error", func(t *testing.T) {
 		t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 		clock := withMockClock(t, t0)
 
@@ -2160,7 +2167,7 @@ func TestCodexSubscriptionSharingUsageLimitBootstrapFailover(t *testing.T) {
 			clock.advance(11 * time.Second)
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(sharingErrorFrame))
 			// Hold the connection open until the client closes it so the test
-			// observes executor disconnect notification rather than server-induced EOF.
+			// observes the executor teardown rather than server-induced EOF.
 			_, _, _ = conn.ReadMessage()
 		}))
 		defer srv.Close()
@@ -2172,26 +2179,13 @@ func TestCodexSubscriptionSharingUsageLimitBootstrapFailover(t *testing.T) {
 
 		const sessionID = "issue-8929-ws-timeout-session"
 		disconnectCh := exec.UpstreamDisconnectChan(sessionID)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		canceled := make(chan struct{})
-		go func() {
-			<-disconnectCh
-			cancel()
-			close(canceled)
-		}()
+		ctx := context.Background()
 
 		req, opts := codexWebsocketRequest()
 		opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID}
 		result, err := exec.ExecuteStream(ctx, codexTestAuth(srv.URL), req, opts)
 		if err != nil {
 			t.Fatalf("expected timed-out bootstrap error to be delivered in-stream, got direct err=%v", err)
-		}
-
-		select {
-		case <-canceled:
-			t.Fatal("disconnect notification fired and canceled ctx before buffered error was delivered")
-		default:
 		}
 
 		payloads, streamErr := drainChunks(result)
@@ -2213,9 +2207,10 @@ func TestCodexSubscriptionSharingUsageLimitBootstrapFailover(t *testing.T) {
 			t.Fatalf("expected nil RetryAfter for error without reset hint, got %v", *retry.RetryAfter())
 		}
 		select {
-		case <-canceled:
-		case <-time.After(5 * time.Second):
-			t.Fatal("downstream disconnect was never signalled after the error was delivered")
+		case disconnectErr := <-disconnectCh:
+			t.Fatalf("quota failure should be delivered through the result stream, got disconnect: %v", disconnectErr)
+		default:
 		}
+
 	})
 }

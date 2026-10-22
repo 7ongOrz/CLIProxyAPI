@@ -6,10 +6,15 @@ import (
 )
 
 type downstreamWebsocketContextKey struct{}
-type requireUpstreamWebsocketContextKey struct{}
+type requiredUpstreamTransportKey struct{}
 type upstreamAttemptTrackerContextKey struct{}
 type localWebsocketTurnTrackerContextKey struct{}
 type continuityWaitObserverContextKey struct{}
+
+const (
+	upstreamHTTP      = "http"
+	upstreamWebsocket = "websocket"
+)
 
 // ContinuityWaitObserver notifies a downstream transport when a real continuity wait starts and ends.
 type ContinuityWaitObserver interface {
@@ -52,7 +57,7 @@ func WithoutWebsocketTransport(ctx context.Context) context.Context {
 		ctx = context.Background()
 	}
 	ctx = context.WithValue(ctx, downstreamWebsocketContextKey{}, false)
-	ctx = context.WithValue(ctx, requireUpstreamWebsocketContextKey{}, false)
+	ctx = context.WithValue(ctx, requiredUpstreamTransportKey{}, nil)
 	ctx = context.WithValue(ctx, websocketInputKey{}, nil)
 	ctx = context.WithValue(ctx, localWebsocketTurnTrackerContextKey{}, nil)
 	ctx = context.WithValue(ctx, upstreamAttemptTrackerContextKey{}, nil)
@@ -65,17 +70,25 @@ func WithRequiredUpstreamWebsocket(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, requireUpstreamWebsocketContextKey{}, true)
+	return context.WithValue(ctx, requiredUpstreamTransportKey{}, upstreamWebsocket)
 }
 
 // RequiredUpstreamWebsocket reports whether falling back to an HTTP upstream would lose request context.
 func RequiredUpstreamWebsocket(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(requiredUpstreamTransportKey{}) == upstreamWebsocket
+}
+
+// WithRequiredUpstreamHTTP pins a websocket fallback turn to HTTP across executor selection.
+func WithRequiredUpstreamHTTP(ctx context.Context) context.Context {
 	if ctx == nil {
-		return false
+		ctx = context.Background()
 	}
-	raw := ctx.Value(requireUpstreamWebsocketContextKey{})
-	enabled, ok := raw.(bool)
-	return ok && enabled
+	return context.WithValue(ctx, requiredUpstreamTransportKey{}, upstreamHTTP)
+}
+
+// RequiredUpstreamHTTP reports whether the handler already selected HTTP for this turn.
+func RequiredUpstreamHTTP(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(requiredUpstreamTransportKey{}) == upstreamHTTP
 }
 
 // WithUpstreamAttemptTracker installs a fresh tracker for one provider execution attempt.

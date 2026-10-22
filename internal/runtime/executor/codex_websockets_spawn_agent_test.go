@@ -58,7 +58,13 @@ func TestCodexWebsocketsExecutorRestoresMultiAgentV2NamespaceAcrossIncrementalTu
 			}))
 			t.Cleanup(server.Close)
 
-			executor := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}})
+			cfg := &config.Config{}
+			cfg.Client.Codex.OptimizeMultiAgentV2 = true
+			cfg.Payload.Override = []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "*", Match: []map[string]any{{"input.1.namespace": "collaboration-optimize"}}}},
+				Params: map[string]any{"input.1.name": "operator_alias"},
+			}}
+			executor := NewCodexWebsocketsExecutor(cfg)
 			const executionSessionID = "multi-agent-v2-incremental"
 			t.Cleanup(func() { executor.CloseExecutionSession(executionSessionID) })
 			auth := &cliproxyauth.Auth{
@@ -108,13 +114,33 @@ func TestCodexWebsocketsExecutorRestoresMultiAgentV2NamespaceAcrossIncrementalTu
 			}
 			assertCodexSpawnAgentClientNamespace(t, firstClientPayload)
 
-			secondRequest := []byte(`{"model":"gpt-5.4","previous_response_id":"resp_1","input":[{"type":"function_call_output","call_id":"call_1","output":"done"}]}`)
-			secondClientPayload := execute(secondRequest)
-			secondUpstreamPayload := <-capturedPayload
-			if strings.Contains(string(secondUpstreamPayload), "collaboration") || strings.Contains(string(secondUpstreamPayload), "spawn_agent") {
-				t.Fatalf("incremental upstream request unexpectedly contains collaboration tools: %s", secondUpstreamPayload)
+			// Responses Lite repeats the inventory and can resume history without
+			// repeating the additional_tools item from the parent.
+			continueTurn := func(parent int, wantNamespace, wantName string) []byte {
+				t.Helper()
+				request := fmt.Sprintf(`{
+					"model":"gpt-5.4","previous_response_id":"resp_%[1]d",
+					"input":[
+						{"type":"function_call_output","call_id":"call_%[1]d","output":"done"},
+						{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"history_%[1]d","arguments":"{}"},
+						{"type":"function_call_output","call_id":"history_%[1]d","output":"done"}
+					],
+					"client_metadata":{"x-codex-turn-metadata":"{\"tool_namespaces_info\":{\"collaboration\":{\"name\":\"collaboration\",\"functions\":{\"spawn_agent\":{\"code_mode_name\":\"collaboration__spawn_agent\"}}}}}"}
+				}`, parent)
+				response := execute([]byte(request))
+				upstream := <-capturedPayload
+				call := ojson.GetBytesNoCopy(upstream, "input.1")
+				if call.Get("namespace").String() != wantNamespace || call.Get("name").String() != wantName {
+					t.Fatalf("historical call after payload rules = %s, want %s.%s", call.Raw, wantNamespace, wantName)
+				}
+				metadata := ojson.GetBytesNoCopy(upstream, "client_metadata.x-codex-turn-metadata").String()
+				namespace := ojson.Get(metadata, "tool_namespaces_info."+wantNamespace)
+				if namespace.Get("name").String() != wantNamespace || namespace.Get("functions.spawn_agent.code_mode_name").String() != wantNamespace+"__spawn_agent" {
+					t.Fatalf("tool inventory for %q = %s", wantNamespace, metadata)
+				}
+				return response
 			}
-			assertCodexSpawnAgentClientNamespace(t, secondClientPayload)
+			assertCodexSpawnAgentClientNamespace(t, continueTurn(1, "collaboration-optimize", "operator_alias"))
 
 			conflictingRequest := []byte(`{"model":"gpt-5.4","tools":[{"type":"namespace","name":"collaboration-optimize","tools":[{"type":"function","name":"spawn_agent","description":"User-defined tool."}]}],"input":[{"type":"message","role":"user","content":"use the user-defined namespace"}]}`)
 			conflictingClientPayload := execute(conflictingRequest)
@@ -126,12 +152,7 @@ func TestCodexWebsocketsExecutorRestoresMultiAgentV2NamespaceAcrossIncrementalTu
 				t.Fatalf("user-defined collaboration-optimize namespace was rewritten: %s", conflictingClientPayload)
 			}
 
-			fourthRequest := []byte(`{"model":"gpt-5.4","previous_response_id":"resp_3","input":[{"type":"function_call_output","call_id":"call_3","output":"done"}]}`)
-			fourthClientPayload := execute(fourthRequest)
-			fourthUpstreamPayload := <-capturedPayload
-			if strings.Contains(string(fourthUpstreamPayload), "collaboration") || strings.Contains(string(fourthUpstreamPayload), "spawn_agent") {
-				t.Fatalf("post-conflict incremental upstream request unexpectedly contains collaboration tools: %s", fourthUpstreamPayload)
-			}
+			fourthClientPayload := continueTurn(3, "collaboration", "spawn_agent")
 			if !strings.Contains(string(fourthClientPayload), `"namespace":"collaboration-optimize"`) {
 				t.Fatalf("user-defined namespace was rewritten on the post-conflict incremental turn: %s", fourthClientPayload)
 			}
@@ -146,8 +167,9 @@ func TestCodexWebsocketsExecutorRestoresMultiAgentV2NamespaceAcrossIncrementalTu
 			sixthRequest := []byte(`{"model":"gpt-5.4","previous_response_id":"resp_5","input":[{"type":"function_call_output","call_id":"call_5","output":"done"}]}`)
 			sixthClientPayload := execute(sixthRequest)
 			sixthUpstreamPayload := <-capturedPayload
-			if strings.Contains(string(sixthUpstreamPayload), "collaboration") || strings.Contains(string(sixthUpstreamPayload), "spawn_agent") {
-				t.Fatalf("re-enabled incremental upstream request unexpectedly contains collaboration tools: %s", sixthUpstreamPayload)
+			if ojson.GetBytesNoCopy(sixthUpstreamPayload, `input.#(type=="additional_tools")`).Exists() ||
+				ojson.GetBytesNoCopy(sixthUpstreamPayload, `tools.#(type=="namespace")`).Exists() {
+				t.Fatalf("incremental request repeated the tool declarations: %s", sixthUpstreamPayload)
 			}
 			assertCodexSpawnAgentClientNamespace(t, sixthClientPayload)
 

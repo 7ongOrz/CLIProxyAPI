@@ -2,85 +2,56 @@ package helps
 
 import (
 	"testing"
+
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestHasMeaningfulCodexOutputDelta(t *testing.T) {
-	// Empty string deltas must NOT be treated as meaningful output
-	if HasMeaningfulCodexOutputDelta([]byte(`{"type":"response.output_text.delta","delta":""}`)) {
-		t.Fatal("empty output_text.delta must return false")
-	}
-	if HasMeaningfulCodexOutputDelta([]byte(`{"type":"response.output_text.delta","delta":"   "}`)) {
-		t.Fatal("whitespace output_text.delta must return false")
-	}
-	if HasMeaningfulCodexOutputDelta([]byte(`{"type":"response.reasoning_text.delta","delta":""}`)) {
-		t.Fatal("empty reasoning_text.delta must return false")
-	}
-	if HasMeaningfulCodexOutputDelta([]byte(`{"type":"response.function_call_arguments.delta","delta":""}`)) {
-		t.Fatal("empty function_call_arguments.delta must return false")
-	}
-
-	// Meaningful content deltas
-	if !HasMeaningfulCodexOutputDelta([]byte(`{"type":"response.output_text.delta","delta":"Hello"}`)) {
-		t.Fatal("non-empty output_text.delta must return true")
-	}
-	if !HasMeaningfulCodexOutputDelta([]byte(`{"type":"response.reasoning_text.delta","delta":"thinking"}`)) {
-		t.Fatal("non-empty reasoning_text.delta must return true")
-	}
-	if !HasMeaningfulCodexOutputDelta([]byte(`{"type":"response.function_call_arguments.delta","delta":"{\"id\":1}"}`)) {
-		t.Fatal("non-empty function_call_arguments.delta must return true")
+	for _, tc := range []struct {
+		event string
+		want  bool
+	}{
+		{`{"type":"response.output_text.delta","delta":""}`, false},
+		{`{"type":"response.output_text.delta","delta":"   "}`, false},
+		{`{"type":"response.reasoning_text.delta","delta":""}`, false},
+		{`{"type":"response.function_call_arguments.delta","delta":""}`, false},
+		{`{"type":"response.output_text.delta","delta":"Hello"}`, true},
+		{`{"type":"response.reasoning_text.delta","delta":"thinking"}`, true},
+		{`{"type":"response.function_call_arguments.delta","delta":"{\"id\":1}"}`, true},
+		{`{"type":"response.custom_tool_call_input.delta","delta":"*** Begin Patch"}`, true},
+	} {
+		if got := HasMeaningfulCodexOutputDelta([]byte(tc.event)); got != tc.want {
+			t.Errorf("event %s: meaningful delta = %t, want %t", tc.event, got, tc.want)
+		}
 	}
 }
 
-func TestIsCodexTerminalEmptyIncomplete(t *testing.T) {
-	// Case 1: True empty incomplete with explicit numeric 0
-	trueEmpty := []byte(`{"type":"response.incomplete","response":{"id":"r1","output":[],"usage":{"output_tokens":0}}}`)
-	if !IsCodexTerminalEmptyIncomplete(trueEmpty, 0, false) {
-		t.Fatal("expected true for true empty incomplete with numeric 0 tokens")
-	}
-
-	// Case 2: Partial output with non-empty text deltas emitted
-	if IsCodexTerminalEmptyIncomplete(trueEmpty, 0, true) {
-		t.Fatal("expected false when output deltas were observed")
-	}
-
-	// Case 3: Partial output with completed output items
-	if IsCodexTerminalEmptyIncomplete(trueEmpty, 1, false) {
-		t.Fatal("expected false when output items exist")
-	}
-
-	// Case 4: Positive output tokens
-	positiveTokens := []byte(`{"type":"response.incomplete","response":{"id":"r1","output":[],"usage":{"output_tokens":5}}}`)
-	if IsCodexTerminalEmptyIncomplete(positiveTokens, 0, false) {
-		t.Fatal("expected false when output_tokens > 0")
-	}
-
-	// Case 5: Float output tokens (e.g. 0.5) must NOT be truncated to 0
-	floatTokens := []byte(`{"type":"response.incomplete","response":{"id":"r1","output":[],"usage":{"output_tokens":0.5}}}`)
-	if IsCodexTerminalEmptyIncomplete(floatTokens, 0, false) {
-		t.Fatal("expected false when output_tokens is 0.5")
-	}
-
-	// Case 6: Missing output_tokens field
-	missingTokens := []byte(`{"type":"response.incomplete","response":{"id":"r1","output":[],"usage":{}}}`)
-	if IsCodexTerminalEmptyIncomplete(missingTokens, 0, false) {
-		t.Fatal("expected false when output_tokens is missing")
-	}
-
-	// Case 7: Null output_tokens field
-	nullTokens := []byte(`{"type":"response.incomplete","response":{"id":"r1","output":[],"usage":{"output_tokens":null}}}`)
-	if IsCodexTerminalEmptyIncomplete(nullTokens, 0, false) {
-		t.Fatal("expected false when output_tokens is null")
-	}
-
-	// Case 8: response.output array contains items
-	nonEmptyOutput := []byte(`{"type":"response.incomplete","response":{"id":"r1","output":[{"type":"message"}],"usage":{"output_tokens":0}}}`)
-	if IsCodexTerminalEmptyIncomplete(nonEmptyOutput, 0, false) {
-		t.Fatal("expected false when response.output is non-empty")
-	}
-
-	// Case 9: Different event type (response.completed)
-	completedEvent := []byte(`{"type":"response.completed","response":{"id":"r1","output":[],"usage":{"output_tokens":0}}}`)
-	if IsCodexTerminalEmptyIncomplete(completedEvent, 0, false) {
-		t.Fatal("expected false for response.completed")
+func TestIsCodexEmptyStreamFailure(t *testing.T) {
+	const empty = `{"type":"response.incomplete","response":{"output":[],"usage":{"output_tokens":0}}}`
+	for _, tc := range []struct {
+		name     string
+		format   sdktranslator.Format
+		event    string
+		items    int
+		sawDelta bool
+		want     bool
+	}{
+		{name: "Responses", format: sdktranslator.FormatOpenAIResponse, event: empty},
+		{name: "Codex", format: sdktranslator.FormatCodex, event: empty},
+		{name: "empty chat completion", format: sdktranslator.FormatOpenAI, event: empty, want: true},
+		{name: "partial delta", format: sdktranslator.FormatOpenAI, event: empty, sawDelta: true},
+		{name: "completed item", format: sdktranslator.FormatOpenAI, event: empty, items: 1},
+		{name: "interruption", format: sdktranslator.FormatOpenAI, event: `{"type":"response.incomplete","response":{"incomplete_details":{"reason":"interrupted"},"usage":{"output_tokens":0}}}`},
+		{name: "moderation", format: sdktranslator.FormatOpenAI, event: `{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"},"usage":{"output_tokens":0}}}`},
+		{name: "nonempty output", format: sdktranslator.FormatOpenAI, event: `{"type":"response.incomplete","response":{"output":[{"type":"message"}],"usage":{"output_tokens":0}}}`},
+		{name: "completed", format: sdktranslator.FormatOpenAI, event: `{"type":"response.completed","response":{"usage":{"output_tokens":0}}}`},
+		{name: "positive tokens", format: sdktranslator.FormatOpenAI, event: `{"type":"response.incomplete","response":{"usage":{"output_tokens":5}}}`},
+		{name: "fractional tokens", format: sdktranslator.FormatOpenAI, event: `{"type":"response.incomplete","response":{"usage":{"output_tokens":0.5}}}`},
+		{name: "missing tokens", format: sdktranslator.FormatOpenAI, event: `{"type":"response.incomplete","response":{"usage":{}}}`},
+		{name: "null tokens", format: sdktranslator.FormatOpenAI, event: `{"type":"response.incomplete","response":{"usage":{"output_tokens":null}}}`},
+	} {
+		if got := IsCodexEmptyStreamFailure(tc.format, []byte(tc.event), tc.items, tc.sawDelta); got != tc.want {
+			t.Errorf("%s: failure = %t, want %t", tc.name, got, tc.want)
+		}
 	}
 }

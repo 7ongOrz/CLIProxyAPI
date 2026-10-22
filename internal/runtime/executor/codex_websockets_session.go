@@ -56,11 +56,7 @@ type codexWebsocketSession struct {
 
 	reqMu sync.Mutex
 
-	connMu sync.Mutex
-	// recoverTransport (under connMu): the current turn belongs to a downstream websocket,
-	// so a transport loss ends the turn but not the downstream socket.
-	recoverTransport          bool
-	turnContext               context.Context // attempt context of the current turn
+	connMu                    sync.Mutex
 	conn                      *websocket.Conn
 	connCloser                *websocketConnectionCloser
 	wsURL                     string
@@ -68,23 +64,23 @@ type codexWebsocketSession struct {
 	proxyURL                  string
 	useSIWC                   bool
 	connCfg                   *config.Config
-	hasConnCfg                bool
 	multiAgentV2OptimizedConn *websocket.Conn
-	lifecycleBindMu           sync.Mutex
+	pendingHandshakeConn      *websocket.Conn
+	pendingHandshakeHeaders   http.Header
 	lifecycle                 cliproxyexecutor.ExecutionLifecycle
-	lifecycleModel            string
 
 	writeMu sync.Mutex
 
-	activeMu     sync.Mutex
-	activeConn   *websocket.Conn
-	activeCh     chan codexWebsocketRead
-	activeDone   <-chan struct{}
-	activeCancel context.CancelFunc
-	terminalConn *websocket.Conn
-	terminalErr  error
+	activeMu        sync.Mutex
+	activeCh        chan codexWebsocketRead
+	activeConn      *websocket.Conn
+	activeDone      chan struct{}
+	activeClosedCh  chan codexWebsocketRead
+	activeClosedErr error
+	sessionErr      error
 
 	responseStateConn *websocket.Conn
+	terminalErr       error
 	// Presence marks a terminal response; the value is its optional effort update.
 	terminalResponseIDs map[string]string
 	// activeResponseID is the newest response known to run, or to have run,
@@ -101,14 +97,14 @@ type codexWebsocketSession struct {
 	duplexUnackSteers      int
 	duplexAcceptedSteers   map[string]codexDuplexAcceptedSteer
 	duplexWaitingParent    string
+	interruptAckHandler    func([]byte)
 
-	readerConn *websocket.Conn
-
-	upstreamDisconnectOnce    sync.Once
-	upstreamDisconnectCh      chan error
-	upstreamDisconnectErrMu   sync.RWMutex
-	upstreamDisconnectErrConn *websocket.Conn
-	upstreamDisconnectErr     error
+	upstreamGeneration           uint64
+	upstreamDisconnectGeneration uint64
+	upstreamDisconnectCh         chan error
+	upstreamDisconnectErrMu      sync.RWMutex
+	upstreamDisconnectErrConn    *websocket.Conn
+	upstreamDisconnectErr        error
 
 	lastEventMu   sync.Mutex
 	lastEventConn *websocket.Conn
@@ -122,58 +118,103 @@ type codexDuplexAcceptedSteer struct {
 
 type codexWebsocketRead struct {
 	conn    *websocket.Conn
-	msgType int
 	payload []byte
 	err     error
 }
 
-func (s *codexWebsocketSession) setActive(conn *websocket.Conn, ch chan codexWebsocketRead) {
-	if s == nil {
-		return
-	}
-	s.activeMu.Lock()
-	s.setActiveLocked(conn, ch)
-	s.activeMu.Unlock()
+type websocketUpstreamDisconnectEvent struct {
+	cause      error
+	generation uint64
 }
 
-func (s *codexWebsocketSession) setActiveLocked(conn *websocket.Conn, ch chan codexWebsocketRead) {
-	if s.activeCancel != nil {
-		s.activeCancel()
-		s.activeCancel = nil
-		s.activeDone = nil
+func (e websocketUpstreamDisconnectEvent) Error() string {
+	if e.cause == nil {
+		return "upstream websocket disconnected"
 	}
-	s.activeConn = conn
-	s.activeCh = ch
+	return e.cause.Error()
+}
+
+func (e websocketUpstreamDisconnectEvent) Unwrap() error {
+	return e.cause
+}
+
+func (e websocketUpstreamDisconnectEvent) UpstreamDisconnectGeneration() uint64 {
+	return e.generation
+}
+
+type codexWebsocketUpstreamResetError struct {
+	cause error
+}
+
+func (e codexWebsocketUpstreamResetError) Error() string {
+	if e.cause == nil {
+		return "codex websockets executor: upstream websocket reset"
+	}
+	return fmt.Sprintf("codex websockets executor: upstream websocket reset: %v", e.cause)
+}
+
+func (e codexWebsocketUpstreamResetError) Unwrap() error { return e.cause }
+
+func (s *codexWebsocketSession) resetActiveTurnStateLocked() {
 	s.activeResponseID = ""
 	s.activeResponseTerminal = false
 	s.duplexPendingCreates = 0
 	s.duplexUnackSteers = 0
 	s.duplexAcceptedSteers = nil
 	s.duplexWaitingParent = ""
-	if conn != nil && ch != nil {
-		activeCtx, activeCancel := context.WithCancel(context.Background())
-		s.activeDone = activeCtx.Done()
-		s.activeCancel = activeCancel
-	}
 }
 
 func (s *codexWebsocketSession) activate(conn *websocket.Conn) chan codexWebsocketRead {
-	if s == nil || conn == nil {
-		return nil
-	}
-	ch := make(chan codexWebsocketRead, 4096)
+	// Bind the reader while the session still owns the connection. A lifecycle
+	// can end between the handshake and this turn's first write.
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
 	s.activeMu.Lock()
-	if s.terminalConn == conn && s.terminalErr != nil {
-		errTerminal := s.terminalErr
-		s.activeMu.Unlock()
-		ch <- codexWebsocketRead{conn: conn, err: errTerminal}
+	defer s.activeMu.Unlock()
+
+	var err error
+	switch {
+	case s.sessionErr != nil:
+		err = s.sessionErr
+	case s.responseStateConn == conn && s.terminalErr != nil:
+		err = s.terminalErr
+	case s.conn != conn:
+		err = fmt.Errorf("websockets executor: connection closed before reader activation")
+	}
+	if err != nil {
+		ch := make(chan codexWebsocketRead, 1)
+		ch <- codexWebsocketRead{conn: conn, err: err}
 		close(ch)
 		return ch
 	}
-	s.setActiveLocked(conn, ch)
-	s.activeMu.Unlock()
-	extendCodexWebsocketReadDeadline(conn)
+
+	if s.activeDone != nil {
+		close(s.activeDone)
+	}
+	s.activeClosedCh = nil
+	s.activeClosedErr = nil
+	s.resetActiveTurnStateLocked()
+	s.activeConn = conn
+	s.activeCh = make(chan codexWebsocketRead, 4096)
+	s.activeDone = make(chan struct{})
+	return s.activeCh
+}
+
+func (s *codexWebsocketSession) activateCodex(conn *websocket.Conn) chan codexWebsocketRead {
+	ch := s.activate(conn)
+	if s.hasActiveReader(conn) {
+		extendCodexWebsocketReadDeadline(conn)
+	}
 	return ch
+}
+
+func (s *codexWebsocketSession) hasActiveReader(conn *websocket.Conn) bool {
+	if s == nil || conn == nil {
+		return false
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.activeConn == conn && s.activeCh != nil
 }
 
 func (s *codexWebsocketSession) hasActiveTurnLocked(conn *websocket.Conn) bool {
@@ -203,30 +244,30 @@ func (s *codexWebsocketSession) hasActiveTurn(conn *websocket.Conn) bool {
 	return s.hasActiveTurnLocked(conn)
 }
 
-func (s *codexWebsocketSession) beginDuplexCreate(conn *websocket.Conn) bool {
+func (s *codexWebsocketSession) beginDuplexCreate(conn *websocket.Conn) (startedFromIdle bool) {
 	if s == nil || conn == nil {
-		return true
+		return false
 	}
 	s.activeMu.Lock()
-	wasActive := s.hasActiveTurnLocked(conn)
+	startedFromIdle = !s.hasActiveTurnLocked(conn)
 	if s.activeConn == conn && s.activeCh != nil {
 		s.duplexPendingCreates++
 	}
 	s.activeMu.Unlock()
-	return wasActive
+	return startedFromIdle
 }
 
-func (s *codexWebsocketSession) beginDuplexSteer(conn *websocket.Conn) bool {
+func (s *codexWebsocketSession) beginDuplexSteer(conn *websocket.Conn) (startedFromIdle bool) {
 	if s == nil || conn == nil {
-		return true
+		return false
 	}
 	s.activeMu.Lock()
-	wasActive := s.hasActiveTurnLocked(conn)
+	startedFromIdle = !s.hasActiveTurnLocked(conn)
 	if s.activeConn == conn && s.activeCh != nil {
 		s.duplexUnackSteers++
 	}
 	s.activeMu.Unlock()
-	return wasActive
+	return startedFromIdle
 }
 
 func (s *codexWebsocketSession) clearDuplexWaitingParent(conn *websocket.Conn) {
@@ -240,35 +281,42 @@ func (s *codexWebsocketSession) clearDuplexWaitingParent(conn *websocket.Conn) {
 	s.activeMu.Unlock()
 }
 
-func (s *codexWebsocketSession) resetTerminalError(conn *websocket.Conn) {
-	if s == nil || conn == nil {
-		return
-	}
+func (s *codexWebsocketSession) bindResponseState(conn *websocket.Conn) {
 	s.activeMu.Lock()
-	s.terminalConn = conn
-	s.terminalErr = nil
+	defer s.activeMu.Unlock()
 	if s.responseStateConn != conn {
 		s.responseStateConn = conn
+		s.terminalErr = nil
 		s.terminalResponseIDs = make(map[string]string)
+		s.interruptAckHandler = nil
 	}
-	s.activeMu.Unlock()
 }
 
-func (s *codexWebsocketSession) markTerminalError(conn *websocket.Conn, err error) bool {
-	if s == nil || conn == nil || err == nil {
-		return false
+func (s *codexWebsocketSession) storeHandshakeHeadersForReplay(conn *websocket.Conn, headers http.Header) {
+	if s == nil || conn == nil || len(headers) == 0 {
+		return
 	}
 	s.connMu.Lock()
-	if s.conn != conn {
-		s.connMu.Unlock()
-		return false
+	if s.conn == conn {
+		s.pendingHandshakeConn = conn
+		s.pendingHandshakeHeaders = headers.Clone()
 	}
-	s.activeMu.Lock()
-	s.terminalConn = conn
-	s.terminalErr = err
-	s.activeMu.Unlock()
 	s.connMu.Unlock()
-	return true
+}
+
+func (s *codexWebsocketSession) takeHandshakeHeadersForReplay(conn *websocket.Conn) http.Header {
+	if s == nil || conn == nil {
+		return nil
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.conn != conn || s.pendingHandshakeConn != conn {
+		return nil
+	}
+	headers := s.pendingHandshakeHeaders
+	s.pendingHandshakeConn = nil
+	s.pendingHandshakeHeaders = nil
+	return headers
 }
 
 func (s *codexWebsocketSession) activeForConn(conn *websocket.Conn) (chan codexWebsocketRead, <-chan struct{}) {
@@ -283,35 +331,85 @@ func (s *codexWebsocketSession) activeForConn(conn *websocket.Conn) (chan codexW
 	return s.activeCh, s.activeDone
 }
 
-func clearRetryActiveState(sess *codexWebsocketSession, conn *websocket.Conn, ch chan codexWebsocketRead) bool {
-	if sess == nil {
-		return false
+func (s *codexWebsocketSession) clearActive(conn *websocket.Conn, ch chan codexWebsocketRead) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if s.activeClosedCh == ch {
+		s.activeClosedCh = nil
+		s.activeClosedErr = nil
 	}
-	return sess.clearActive(conn, ch)
+	if s.activeConn == conn && s.activeCh == ch {
+		s.finishActiveReadLocked(nil)
+	}
 }
 
-func (s *codexWebsocketSession) clearActive(conn *websocket.Conn, ch chan codexWebsocketRead) bool {
+// A full queue still drains its payloads before readPayload returns the error.
+func (s *codexWebsocketSession) finishActiveReadLocked(err error) {
+	if err != nil {
+		s.activeClosedCh = s.activeCh
+		s.activeClosedErr = err
+		select {
+		case s.activeCh <- codexWebsocketRead{conn: s.activeConn, err: err}:
+		default:
+		}
+	}
+	s.activeCh = nil
+	s.activeConn = nil
+	s.resetActiveTurnStateLocked()
+	close(s.activeDone)
+	s.activeDone = nil
+}
+
+func (s *codexWebsocketSession) activeDoneFor(ch chan codexWebsocketRead) <-chan struct{} {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if s.activeCh != ch {
+		return nil
+	}
+	return s.activeDone
+}
+
+func (s *codexWebsocketSession) closedActiveErrorFor(ch chan codexWebsocketRead) error {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if s.sessionErr != nil {
+		return s.sessionErr
+	}
+	if s.activeClosedCh == ch {
+		return s.activeClosedErr
+	}
+	return fmt.Errorf("websocket session read channel inactive")
+}
+
+func (s *codexWebsocketSession) sessionError() error {
 	if s == nil {
-		return false
+		return nil
 	}
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
-	if s.activeConn != conn || s.activeCh != ch {
+	return s.sessionErr
+}
+
+func (s *codexWebsocketSession) endSessionReads(err error) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	s.sessionErr = err
+	if s.activeCh != nil {
+		s.finishActiveReadLocked(err)
+	}
+}
+
+func (s *codexWebsocketSession) closeActiveReadForConn(conn *websocket.Conn, err error) bool {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	// Readers joining after the disconnect see the same cause as the active reader.
+	if s.responseStateConn == conn && s.terminalErr == nil {
+		s.terminalErr = err
+	}
+	if s.activeConn != conn || s.activeCh == nil {
 		return false
 	}
-	s.activeConn = nil
-	s.activeCh = nil
-	s.activeResponseID = ""
-	s.activeResponseTerminal = false
-	s.duplexPendingCreates = 0
-	s.duplexUnackSteers = 0
-	s.duplexAcceptedSteers = nil
-	s.duplexWaitingParent = ""
-	if s.activeCancel != nil {
-		s.activeCancel()
-	}
-	s.activeCancel = nil
-	s.activeDone = nil
+	s.finishActiveReadLocked(err)
 	return true
 }
 
@@ -322,22 +420,29 @@ var (
 	testWebsocketWriteChunkHook   func(chunkIndex int, totalChunks int)
 )
 
-func (s *codexWebsocketSession) writeMessage(conn *websocket.Conn, msgType int, payload []byte) error {
-	if s == nil {
-		return fmt.Errorf("codex websockets executor: session is nil")
-	}
-	if conn == nil {
-		return fmt.Errorf("codex websockets executor: websocket conn is nil")
-	}
+func (s *codexWebsocketSession) writeMessage(conn *websocket.Conn, payload []byte, renewReadDeadline bool) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+
+	// A new Codex turn gets a full idle window on both sides of a large write.
+	if renewReadDeadline {
+		extendCodexWebsocketReadDeadline(conn)
+	}
+	err := writeWebsocketTextMessage(conn, payload)
+	if renewReadDeadline && err == nil {
+		extendCodexWebsocketReadDeadline(conn)
+	}
+	return err
+}
+
+func writeWebsocketTextMessage(conn *websocket.Conn, payload []byte) error {
 	if testWebsocketWritePayloadHook != nil {
 		testWebsocketWritePayloadHook(conn)
 	}
 	if len(payload) <= codexWebsocketWriteChunkSize {
-		return conn.WriteMessage(msgType, payload)
+		return conn.WriteMessage(websocket.TextMessage, payload)
 	}
-	w, errNext := conn.NextWriter(msgType)
+	w, errNext := conn.NextWriter(websocket.TextMessage)
 	if errNext != nil {
 		return errNext
 	}
@@ -383,27 +488,6 @@ func (s *codexWebsocketSession) isMultiAgentV2Optimized(conn *websocket.Conn) bo
 	return s.conn == conn && s.multiAgentV2OptimizedConn == conn
 }
 
-// sendTerminalWebsocketRead reports whether it invalidated a full channel's connection before waiting.
-func sendTerminalWebsocketRead(ch chan<- codexWebsocketRead, done <-chan struct{}, event codexWebsocketRead, invalidate func()) bool {
-	select {
-	case ch <- event:
-		return false
-	case <-done:
-		return false
-	default:
-	}
-
-	invalidated := invalidate != nil
-	if invalidated {
-		invalidate()
-	}
-	select {
-	case ch <- event:
-	case <-done:
-	}
-	return invalidated
-}
-
 func (s *codexWebsocketSession) parentEffort(id string) string {
 	if s == nil || id == "" {
 		return ""
@@ -435,7 +519,7 @@ func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
 	if s == nil || conn == nil {
 		return
 	}
-	s.resetTerminalError(conn)
+	s.bindResponseState(conn)
 	s.resetUpstreamDisconnectError(conn)
 	conn.SetPingHandler(func(appData string) error {
 		sessionID := ""
@@ -472,34 +556,41 @@ func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
 	})
 }
 
-func (s *codexWebsocketSession) bindExecutionLifecycle(opts cliproxyexecutor.Options, conn *websocket.Conn, closer *websocketConnectionCloser, model string) error {
-	if closer == nil {
-		return fmt.Errorf("codex websockets executor: websocket connection closer is nil")
-	}
-	if s == nil {
-		return cliproxyexecutor.BindExecutionResource(opts, closer)
-	}
-	lifecycle := opts.ExecutionLifecycle
-	if lifecycle == nil || conn == nil {
+// The request lock serializes binds. A rejected binding must release its
+// socket before the caller can hand the session to the next turn.
+func (s *codexWebsocketSession) bindExecutionLifecycle(lifecycle cliproxyexecutor.ExecutionLifecycle, conn *websocket.Conn, closer *websocketConnectionCloser) error {
+	if lifecycle == nil {
 		return nil
 	}
-
-	s.lifecycleBindMu.Lock()
-	defer s.lifecycleBindMu.Unlock()
 
 	s.connMu.Lock()
-	if s.conn == conn && s.connCloser == nil {
-		s.connCloser = closer
+	if s.conn != conn || s.connCloser != closer {
+		s.connMu.Unlock()
+		return fmt.Errorf("codex websockets executor: websocket connection changed during lifecycle bind")
 	}
-	alreadyBound := s.conn == conn && s.connCloser == closer && s.lifecycle == lifecycle
-	s.connMu.Unlock()
-	if alreadyBound {
+	previous := s.lifecycle
+	if previous == lifecycle {
+		s.connMu.Unlock()
 		return nil
+	}
+	s.lifecycle = lifecycle
+	s.connMu.Unlock()
+	if previous != nil {
+		defer previous.End("target_replaced")
 	}
 
 	if errBind := lifecycle.Bind(func() error {
-		return s.closeBoundConnection(conn, closer, lifecycle)
+		return s.closeBoundLifecycle(lifecycle)
 	}); errBind != nil {
+		s.connMu.Lock()
+		if s.conn == conn {
+			s.lifecycle = nil
+			s.clearConnectionLocked()
+		}
+		s.connMu.Unlock()
+		if errClose := closer.Close(); errClose != nil {
+			log.Errorf("websockets executor: close lifecycle bind failure connection error: %v", errClose)
+		}
 		return errBind
 	}
 	if retained, ok := lifecycle.(interface{ Retain() }); ok {
@@ -507,66 +598,43 @@ func (s *codexWebsocketSession) bindExecutionLifecycle(opts cliproxyexecutor.Opt
 	}
 
 	s.connMu.Lock()
-	if s.conn != conn || s.connCloser != closer {
-		s.connMu.Unlock()
+	defer s.connMu.Unlock()
+	if s.conn != conn || s.lifecycle != lifecycle {
 		return fmt.Errorf("codex websockets executor: websocket connection closed during lifecycle bind")
-	}
-	previous := s.lifecycle
-	s.lifecycle = lifecycle
-	s.lifecycleModel = strings.TrimSpace(model)
-	s.connMu.Unlock()
-	if previous != nil && previous != lifecycle {
-		previous.End("target_replaced")
 	}
 	return nil
 }
 
-func (s *codexWebsocketSession) closeBoundConnection(conn *websocket.Conn, closer *websocketConnectionCloser, lifecycle cliproxyexecutor.ExecutionLifecycle) error {
-	if s == nil || conn == nil {
+func (s *codexWebsocketSession) closeBoundLifecycle(lifecycle cliproxyexecutor.ExecutionLifecycle) error {
+	s.connMu.Lock()
+	if s.lifecycle != lifecycle {
+		s.connMu.Unlock()
+		go lifecycle.End("connection_closed")
 		return nil
 	}
-	s.detachConnection(conn, lifecycle)
-	errClose := closer.Close()
+	conn := s.conn
+	closer := s.connCloser
+	s.lifecycle = nil
+	s.clearConnectionLocked()
+	s.connMu.Unlock()
+
+	s.closeActiveReadForConn(conn, fmt.Errorf("websockets executor: execution lifecycle ended"))
+	var errClose error
+	if closer != nil {
+		errClose = closer.Close()
+	}
 	go lifecycle.End("connection_closed")
 	return errClose
 }
 
-func (s *codexWebsocketSession) detachConnection(conn *websocket.Conn, lifecycle cliproxyexecutor.ExecutionLifecycle) *websocketConnectionCloser {
-	if s == nil || conn == nil {
-		return nil
-	}
-	s.connMu.Lock()
-	var closer *websocketConnectionCloser
-	matched := s.conn == conn
-	if matched {
-		closer = s.connCloser
-		s.conn = nil
-		s.connCloser = nil
-		s.connCfg = nil
-		s.hasConnCfg = false
-		s.multiAgentV2OptimizedConn = nil
-		if s.readerConn == conn {
-			s.readerConn = nil
-		}
-	}
-	if (lifecycle == nil && matched) || (lifecycle != nil && s.lifecycle == lifecycle) {
-		s.lifecycle = nil
-		s.lifecycleModel = ""
-	}
-	s.connMu.Unlock()
-	return closer
-}
-
-func closeWebsocketAfterBindFailure(sess *codexWebsocketSession, conn *websocket.Conn, closer *websocketConnectionCloser) {
-	if conn == nil || closer == nil {
-		return
-	}
-	if sess != nil {
-		sess.detachConnection(conn, nil)
-	}
-	if errClose := closer.Close(); errClose != nil {
-		log.Errorf("websockets executor: close lifecycle bind failure connection error: %v", errClose)
-	}
+// Recovery can retain the execution lifecycle across several upstream sockets.
+func (s *codexWebsocketSession) clearConnectionLocked() {
+	s.conn = nil
+	s.connCloser = nil
+	s.connCfg = nil
+	s.multiAgentV2OptimizedConn = nil
+	s.pendingHandshakeConn = nil
+	s.pendingHandshakeHeaders = nil
 }
 
 func websocketSessionTargetChanged(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string, useSIWC ...bool) bool {
@@ -602,7 +670,7 @@ func (s *codexWebsocketSession) effectiveConfig(authID string, fallback *config.
 		return fallback
 	}
 	s.connMu.Lock()
-	sameConn := s.conn != nil && s.hasConnCfg && strings.TrimSpace(s.authID) == strings.TrimSpace(authID)
+	sameConn := s.conn != nil && strings.TrimSpace(s.authID) == strings.TrimSpace(authID)
 	cfg := s.connCfg
 	s.connMu.Unlock()
 	if sameConn {
@@ -618,24 +686,6 @@ func websocketSessionTargetMatches(sess *codexWebsocketSession, authID string, w
 	return strings.TrimSpace(sess.authID) == strings.TrimSpace(authID) &&
 		strings.TrimSpace(sess.wsURL) == strings.TrimSpace(wsURL) &&
 		strings.TrimSpace(sess.proxyURL) == strings.TrimSpace(proxyURL)
-}
-
-func codexWebsocketRequestUsesSIWC(ctx context.Context, auth *cliproxyauth.Auth, headers http.Header, explicitUseSIWC ...bool) bool {
-	if len(explicitUseSIWC) > 0 {
-		return explicitUseSIWC[0]
-	}
-	if !codexUseSIWC(auth) {
-		return false
-	}
-	if headers != nil {
-		if authHeader := strings.TrimSpace(headers.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-			tok := strings.TrimSpace(authHeader[len("Bearer "):])
-			if siwcTok := codexSIWCAccessToken(auth); siwcTok != "" && tok != "" {
-				return tok == siwcTok
-			}
-		}
-	}
-	return codexUseSIWCForRequest(ctx, auth, headers)
 }
 
 func detachMismatchedWebsocketSessionConn(sess *codexWebsocketSession, authID string, wsURL string, proxyURL string, useSIWC ...bool) (*websocket.Conn, *websocketConnectionCloser, string, string, cliproxyexecutor.ExecutionLifecycle) {
@@ -655,40 +705,9 @@ func detachMismatchedWebsocketSessionConn(sess *codexWebsocketSession, authID st
 	lifecycle := sess.lifecycle
 	closer := sess.connCloser
 	sess.lifecycle = nil
-	sess.lifecycleModel = ""
-	sess.conn = nil
-	sess.connCloser = nil
-	sess.connCfg = nil
-	sess.hasConnCfg = false
+	sess.clearConnectionLocked()
 	sess.useSIWC = false
-	sess.multiAgentV2OptimizedConn = nil
-	if sess.readerConn == conn {
-		sess.readerConn = nil
-	}
 	return conn, closer, previousAuthID, previousWSURL, lifecycle
-}
-
-func configureRawCodexWebsocketConn(conn *websocket.Conn, authID string, wsURL string) {
-	if conn == nil {
-		return
-	}
-	conn.SetPingHandler(func(appData string) error {
-		log.Debugf("codex websockets: upstream ping received session= session_object=none ping_bytes=%d", len(appData))
-		log.Debugf("codex websockets: upstream pong write started session= session_object=none")
-		extendCodexWebsocketReadDeadline(conn)
-		start := time.Now()
-		errPong := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(10*time.Second))
-		if errPong != nil {
-			log.Warnf("codex websockets: upstream pong write failed session= session_object=none duration=%v err=%v", time.Since(start), errPong)
-		} else {
-			log.Debugf("codex websockets: upstream pong replied session= session_object=none duration=%v", time.Since(start))
-		}
-		return errPong
-	})
-	conn.SetPongHandler(func(string) error {
-		extendCodexWebsocketReadDeadline(conn)
-		return nil
-	})
 }
 
 func (s *codexWebsocketSession) setLastEventType(conn *websocket.Conn, eventType string) {
@@ -759,24 +778,22 @@ func (s *codexWebsocketSession) upstreamDisconnectError(conn *websocket.Conn) er
 	return s.upstreamDisconnectErr
 }
 
-func (s *codexWebsocketSession) notifyUpstreamDisconnect(err error) {
-	if s == nil {
+func (s *codexWebsocketSession) queueUpstreamDisconnectLocked(err error, generation uint64) {
+	if s == nil || s.upstreamDisconnectCh == nil {
 		return
 	}
-	if cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
-		// The active turn reports it; an idle loss ends no turn and keeps the downstream socket.
+	event := websocketUpstreamDisconnectEvent{cause: err, generation: generation}
+	select {
+	case s.upstreamDisconnectCh <- event:
 		return
+	default:
 	}
-	s.upstreamDisconnectOnce.Do(func() {
-		if s.upstreamDisconnectCh == nil {
-			return
-		}
-		select {
-		case s.upstreamDisconnectCh <- err:
-		default:
-		}
-		close(s.upstreamDisconnectCh)
-	})
+	// A queued event can belong to an inactive connection; retain the latest disconnect.
+	select {
+	case <-s.upstreamDisconnectCh:
+	default:
+	}
+	s.upstreamDisconnectCh <- event
 }
 
 func executionSessionIDFromOptions(opts cliproxyexecutor.Options) string {
@@ -833,22 +850,75 @@ func (e *CodexWebsocketsExecutor) UpstreamDisconnectChan(sessionID string) <-cha
 	return sess.upstreamDisconnectCh
 }
 
-func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cliproxyauth.Auth, sess *codexWebsocketSession, authID string, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
-	return e.ensureUpstreamConnWithSIWC(ctx, auth, sess, authID, wsURL, headers, codexWebsocketRequestUsesSIWC(ctx, auth, headers))
+func (e *CodexWebsocketsExecutor) UpstreamDisconnectGeneration(sessionID string) uint64 {
+	sess := e.getOrCreateSession(sessionID)
+	if sess == nil {
+		return 0
+	}
+	sess.connMu.Lock()
+	defer sess.connMu.Unlock()
+	return sess.upstreamDisconnectGeneration
 }
 
-func (e *CodexWebsocketsExecutor) ensureUpstreamConnWithSIWC(ctx context.Context, auth *cliproxyauth.Auth, sess *codexWebsocketSession, authID string, wsURL string, headers http.Header, useSIWC bool) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
+func (e *CodexWebsocketsExecutor) UpstreamGeneration(sessionID string) uint64 {
+	sessionID = strings.TrimSpace(sessionID)
+	if e == nil || sessionID == "" {
+		return 0
+	}
+	store := e.store
+	if store == nil {
+		store = globalCodexWebsocketSessionStore
+	}
+	store.mu.Lock()
+	sess := store.sessions[sessionID]
+	store.mu.Unlock()
 	if sess == nil {
-		conn, closer, resp, err := e.dialCodexWebsocket(ctx, auth, wsURL, headers)
-		if conn != nil {
-			configureRawCodexWebsocketConn(conn, authID, wsURL)
-		}
-		return conn, closer, resp, err
+		return 0
+	}
+	sess.connMu.Lock()
+	generation := sess.upstreamGeneration
+	sess.connMu.Unlock()
+	return generation
+}
+
+func (e *CodexWebsocketsExecutor) DropUpstreamSession(sessionID string, reason string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if e == nil || sessionID == "" {
+		return
+	}
+	store := e.store
+	if store == nil {
+		store = globalCodexWebsocketSessionStore
+	}
+	store.mu.Lock()
+	sess := store.sessions[sessionID]
+	store.mu.Unlock()
+	if sess == nil {
+		return
+	}
+	sess.connMu.Lock()
+	conn := sess.conn
+	sess.connMu.Unlock()
+	if conn == nil {
+		return
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "upstream_session_dropped"
+	}
+	sess.dropUpstreamConn(e.Identifier(), conn, reason, nil, wsDropQuiet)
+}
+
+func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cliproxyauth.Auth, sess *codexWebsocketSession, authID string, wsURL string, headers http.Header, useSIWC bool) (*websocket.Conn, *websocketConnectionCloser, *http.Response, bool, error) {
+	if errSession := sess.sessionError(); errSession != nil {
+		return nil, nil, nil, false, errSession
 	}
 	proxyURL := executionProxyURL(ctx, sess.effectiveConfig(authID, e.cfg), auth)
 	if staleConn, staleCloser, staleAuthID, staleWSURL, staleLifecycle := detachMismatchedWebsocketSessionConn(sess, authID, wsURL, proxyURL, useSIWC); staleConn != nil {
-		staleLastEvent := sess.getLastEventType(staleConn)
-		logCodexWebsocketDisconnectedWithLastEvent(sess, sess.sessionID, staleAuthID, staleWSURL, "target_changed", staleLastEvent, nil)
+		sess.connMu.Lock()
+		sess.upstreamGeneration++
+		sess.connMu.Unlock()
+		sess.logDisconnected(e.Identifier(), staleConn, staleAuthID, staleWSURL, "target_changed", nil)
 		if staleCloser != nil {
 			if errClose := staleCloser.Close(); errClose != nil {
 				log.Errorf("codex websockets executor: close stale websocket error: %v", errClose)
@@ -862,30 +932,27 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConnWithSIWC(ctx context.Context
 	sess.connMu.Lock()
 	conn := sess.conn
 	closer := sess.connCloser
-	readerConn := sess.readerConn
 	sess.connMu.Unlock()
 	if conn != nil {
-		if readerConn != conn {
-			sess.connMu.Lock()
-			sess.readerConn = conn
-			sess.connMu.Unlock()
-			sess.configureConn(conn)
-			go e.readUpstreamLoop(sess, conn)
-		}
 		logCodexWebsocketConnectedWithReused(sess, sess.sessionID, authID, wsURL, true)
-		return conn, closer, nil, nil
-	}
-	if errLoss := cliproxyexecutor.WebsocketInputLossError(ctx); errLoss != nil {
-		return nil, nil, nil, errLoss
+		return conn, closer, nil, false, nil
 	}
 
 	dialProxyURL := executionProxyURL(ctx, e.cfg, auth)
 	conn, closer, resp, errDial := e.dialCodexWebsocket(ctx, auth, wsURL, headers)
 	if errDial != nil {
-		return nil, closer, resp, errDial
+		return nil, closer, resp, false, errDial
 	}
 
 	sess.connMu.Lock()
+	if errSession := sess.sessionError(); errSession != nil {
+		sess.connMu.Unlock()
+		if errClose := closer.Close(); errClose != nil {
+			log.Errorf("codex websockets executor: close websocket error: %v", errClose)
+		}
+		closeHTTPResponseBody(resp, "codex websockets executor: closed session handshake")
+		return nil, nil, nil, false, errSession
+	}
 	if sess.conn != nil && websocketSessionTargetMatches(sess, authID, wsURL, dialProxyURL, useSIWC) {
 		previous := sess.conn
 		previousCloser := sess.connCloser
@@ -894,24 +961,22 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConnWithSIWC(ctx context.Context
 			log.Errorf("codex websockets executor: close websocket error: %v", errClose)
 		}
 		logCodexWebsocketConnectedWithReused(sess, sess.sessionID, authID, wsURL, true)
-		return previous, previousCloser, nil, nil
+		return previous, previousCloser, nil, false, nil
 	}
 	sess.conn = conn
 	sess.connCloser = closer
 	sess.connCfg = e.cfg
-	sess.hasConnCfg = true
 	sess.multiAgentV2OptimizedConn = nil
 	sess.wsURL = wsURL
 	sess.authID = authID
 	sess.proxyURL = dialProxyURL
 	sess.useSIWC = useSIWC
-	sess.readerConn = conn
 	sess.connMu.Unlock()
 
 	sess.configureConn(conn)
 	go e.readUpstreamLoop(sess, conn)
 	logCodexWebsocketConnectedWithReused(sess, sess.sessionID, authID, wsURL, false)
-	return conn, closer, resp, nil
+	return conn, closer, resp, true, nil
 }
 
 func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, conn *websocket.Conn) {
@@ -922,64 +987,40 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 		extendCodexWebsocketReadDeadline(conn)
 		msgType, payload, errRead := conn.ReadMessage()
 		if errRead != nil {
-			sess.connMu.Lock()
-			recoverTransport := sess.recoverTransport
-			sess.connMu.Unlock()
-			if recoverTransport {
-				errRead = codexWebsocketTurnTransportError(errRead)
+			if shouldRetryCodexWebsocketSend(mapCodexWebsocketReadError(errRead)) {
+				errRead = codexWebsocketUpstreamResetError{cause: errRead}
 			}
-			sess.markTerminalError(conn, errRead)
-			invalidate := func() {
-				e.invalidateUpstreamConn(sess, conn, "upstream_disconnected", errRead)
-			}
-			invalidated := false
-			if cliproxyexecutor.IsUpstreamWebsocketTurnError(errRead) {
-				// Drop the dead connection before the turn error is visible, so the next
-				// create reconnects instead of writing to it.
-				invalidate()
-				invalidated = true
-			}
-			ch, done := sess.activeForConn(conn)
-			if ch != nil {
-				invalidated = sendTerminalWebsocketRead(ch, done, codexWebsocketRead{conn: conn, err: errRead}, invalidate)
-				if sess.clearActive(conn, ch) {
-					close(ch)
-				}
-			}
-			if !invalidated {
-				invalidate()
-			}
+			sess.dropUpstreamConn(e.Identifier(), conn, "upstream_disconnected", errRead, wsDropReadError)
 			return
 		}
-
+		if msgType == websocket.BinaryMessage {
+			errBinary := fmt.Errorf("codex websockets executor: unexpected binary message")
+			sess.dropUpstreamConn(e.Identifier(), conn, "unexpected_binary", errBinary, wsDropReadError)
+			return
+		}
 		if msgType != websocket.TextMessage {
-			if msgType == websocket.BinaryMessage {
-				errBinary := fmt.Errorf("codex websockets executor: unexpected binary message")
-				sess.markTerminalError(conn, errBinary)
-				invalidate := func() {
-					e.invalidateUpstreamConn(sess, conn, "unexpected_binary", errBinary)
-				}
-				invalidated := false
-				ch, done := sess.activeForConn(conn)
-				if ch != nil {
-					invalidated = sendTerminalWebsocketRead(ch, done, codexWebsocketRead{conn: conn, err: errBinary}, invalidate)
-					if sess.clearActive(conn, ch) {
-						close(ch)
-					}
-				}
-				if !invalidated {
-					invalidate()
-				}
-				return
-			}
 			continue
 		}
 
 		payload = bytes.TrimSpace(payload)
 		if len(payload) > 0 {
-			eventType := strings.Clone(ojson.GetBytesNoCopy(payload, "type").String())
+			eventType := strings.Clone(helps.CodexResponseEventType(payload))
 			if eventType != "" {
 				sess.setLastEventType(conn, eventType)
+			}
+			// Control acknowledgements belong to the connection: a response terminal
+			// event can arrive first and finish its per-response forwarding channel.
+			if eventType == "response.interrupt.accepted" || eventType == "response.interrupt.failed" {
+				sess.activeMu.Lock()
+				var acknowledge func([]byte)
+				if sess.responseStateConn == conn {
+					acknowledge = sess.interruptAckHandler
+				}
+				sess.activeMu.Unlock()
+				if acknowledge != nil {
+					acknowledge(payload)
+					continue
+				}
 			}
 			// Track the running response before delivery: downstream may
 			// still be processing this turn after its active read channel is
@@ -994,12 +1035,8 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 			// id-less failure ends the running one. Success terminals only
 			// carry response.id, and one without an id is left unattributed,
 			// as before.
-			effectiveEventType := eventType
-			if effectiveEventType == "" {
-				effectiveEventType = helps.CodexResponseEventType(payload)
-			}
 			responseID := strings.Clone(ojson.GetBytesNoCopy(payload, "response.id").String())
-			if effectiveEventType == "response.created" {
+			if eventType == "response.created" {
 				parent := strings.Clone(ojson.GetBytesNoCopy(payload, "response.previous_response_id").String())
 				sess.activeMu.Lock()
 				if sess.responseStateConn == conn && sess.activeConn == conn && sess.activeCh != nil {
@@ -1022,7 +1059,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 					}
 				}
 				sess.activeMu.Unlock()
-			} else if strings.HasPrefix(effectiveEventType, "response.steer.") {
+			} else if strings.HasPrefix(eventType, "response.steer.") {
 				steerID := strings.Clone(ojson.GetBytesNoCopy(payload, "steer.id").String())
 				steerParent := strings.Clone(ojson.GetBytesNoCopy(payload, "steer.previous_response_id").String())
 				sess.activeMu.Lock()
@@ -1030,7 +1067,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 					if steerParent == "" {
 						steerParent = sess.activeResponseID
 					}
-					switch effectiveEventType {
+					switch eventType {
 					case "response.steer.accepted":
 						if sess.duplexUnackSteers > 0 {
 							sess.duplexUnackSteers--
@@ -1050,8 +1087,8 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 					}
 				}
 				sess.activeMu.Unlock()
-			} else if isTerminalEvent(effectiveEventType) {
-				failure := effectiveEventType == "error" || effectiveEventType == "response.failed"
+			} else if isTerminalEvent(eventType) {
+				failure := eventType == "error" || eventType == "response.failed"
 				if failure && responseID == "" {
 					responseID = strings.Clone(ojson.GetBytesNoCopy(payload, "response_id").String())
 				}
@@ -1064,7 +1101,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 							// Id-less failure: the running response ended.
 							terminalID = sess.activeResponseID
 						}
-						if terminalID != "" && effectiveEventType != "error" {
+						if terminalID != "" && eventType != "error" {
 							// Match the pre-existing terminal-ID recording,
 							// which never covered error events.
 							sess.terminalResponseIDs[terminalID] = ""
@@ -1096,70 +1133,76 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 			continue
 		}
 		select {
-		case ch <- codexWebsocketRead{conn: conn, msgType: msgType, payload: payload}:
+		case ch <- codexWebsocketRead{conn: conn, payload: payload}:
 		case <-done:
 		}
 	}
 }
 
-func (e *CodexWebsocketsExecutor) invalidateUpstreamConn(sess *codexWebsocketSession, conn *websocket.Conn, reason string, err error) {
-	e.invalidateUpstreamConnWithNotify(sess, conn, reason, err, true)
-}
+type websocketDropMode uint8
 
-func (e *CodexWebsocketsExecutor) invalidateUpstreamConnWithoutDisconnectNotify(sess *codexWebsocketSession, conn *websocket.Conn, reason string, err error) {
-	e.invalidateUpstreamConnWithNotify(sess, conn, reason, err, false)
-}
+const (
+	wsDropNotifyDownstream websocketDropMode = iota
+	wsDropQuiet
+	wsDropForRecovery
+	wsDropReadError
+)
 
-func (e *CodexWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWebsocketSession, conn *websocket.Conn, reason string, err error, notify bool) {
+func (sess *codexWebsocketSession) dropUpstreamConn(provider string, conn *websocket.Conn, reason string, err error, mode websocketDropMode) {
 	if sess == nil || conn == nil {
 		return
 	}
 
 	sess.connMu.Lock()
-	current := sess.conn
-	authID := sess.authID
-	wsURL := sess.wsURL
-	sessionID := sess.sessionID
-	if current == nil || current != conn {
+	if sess.conn != conn {
 		sess.connMu.Unlock()
 		return
 	}
-	lifecycle := sess.lifecycle
-	turnContext := sess.turnContext
-	sess.turnContext = nil
+	authID := sess.authID
+	wsURL := sess.wsURL
 	closer := sess.connCloser
-	sess.lifecycle = nil
-	sess.lifecycleModel = ""
-	sess.conn = nil
-	sess.connCloser = nil
-	sess.connCfg = nil
-	sess.hasConnCfg = false
-	sess.multiAgentV2OptimizedConn = nil
-	if sess.readerConn == conn {
-		sess.readerConn = nil
+	sess.clearConnectionLocked()
+	// Detach even when a queued completion lets the caller finish before reading the error.
+	// Readers observe the new generation under connMu before reusing the session.
+	notify := mode == wsDropNotifyDownstream
+	keepLifecycle := mode == wsDropForRecovery
+	if !keepLifecycle {
+		closeErr := err
+		if closeErr == nil {
+			closeErr = fmt.Errorf("%s websockets executor: upstream connection dropped: %s", provider, reason)
+		}
+		hadReader := sess.closeActiveReadForConn(conn, closeErr)
+		if mode == wsDropReadError {
+			if hadReader {
+				// Home cancels the turn when its lifecycle ends. Let the reader
+				// deliver queued frames and the read result in order.
+				keepLifecycle = true
+			} else {
+				_, reset := err.(codexWebsocketUpstreamResetError)
+				notify = !reset
+			}
+		}
 	}
-	if cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
-		cliproxyexecutor.NotifyWebsocketInputLoss(turnContext)
+	if notify {
+		sess.upstreamDisconnectGeneration++
+		sess.queueUpstreamDisconnectLocked(err, sess.upstreamDisconnectGeneration)
+	} else {
+		sess.upstreamGeneration++
+	}
+	var lifecycle cliproxyexecutor.ExecutionLifecycle
+	if !keepLifecycle {
+		lifecycle = sess.lifecycle
+		sess.lifecycle = nil
 	}
 	sess.connMu.Unlock()
-
-	lastEvent := sess.getLastEventType(conn)
-	logCodexWebsocketDisconnectedWithLastEvent(sess, sessionID, authID, wsURL, reason, lastEvent, err)
-	if notify {
-		sess.notifyUpstreamDisconnect(err)
-	}
+	sess.logDisconnected(provider, conn, authID, wsURL, reason, err)
 	if closer != nil {
 		if errClose := closer.Close(); errClose != nil {
-			log.Errorf("codex websockets executor: close websocket error: %v", errClose)
+			log.Errorf("%s websockets executor: close websocket error: %v", provider, errClose)
 		}
 	}
 	if lifecycle != nil {
-		if owner, ok := lifecycle.(interface{ EndWebsocketTurn(context.Context, string) }); ok && turnContext != nil && err != nil {
-			// The active turn's attempt must survive to deliver its result or error to the conductor and client.
-			owner.EndWebsocketTurn(turnContext, reason)
-		} else {
-			lifecycle.End(reason)
-		}
+		lifecycle.End(reason)
 	}
 }
 
@@ -1217,7 +1260,7 @@ func (e *CodexWebsocketsExecutor) CloseExecutionSession(sessionID string) {
 	delete(store.sessions, sessionID)
 	store.mu.Unlock()
 
-	e.closeExecutionSession(sess, "session_closed")
+	sess.close(e.Identifier(), "session_closed")
 }
 
 func (e *CodexWebsocketsExecutor) closeAllExecutionSessions(reason string) {
@@ -1240,15 +1283,11 @@ func (e *CodexWebsocketsExecutor) closeAllExecutionSessions(reason string) {
 	store.mu.Unlock()
 
 	for i := range sessions {
-		e.closeExecutionSession(sessions[i], reason)
+		sessions[i].close(e.Identifier(), reason)
 	}
 }
 
-func (e *CodexWebsocketsExecutor) closeExecutionSession(sess *codexWebsocketSession, reason string) {
-	closeCodexWebsocketSession(sess, reason)
-}
-
-func closeCodexWebsocketSession(sess *codexWebsocketSession, reason string) {
+func (sess *codexWebsocketSession) close(provider, reason string) {
 	if sess == nil {
 		return
 	}
@@ -1256,6 +1295,7 @@ func closeCodexWebsocketSession(sess *codexWebsocketSession, reason string) {
 	if reason == "" {
 		reason = "session_closed"
 	}
+	sess.endSessionReads(fmt.Errorf("%s websockets executor: execution session closed", provider))
 
 	sess.connMu.Lock()
 	conn := sess.conn
@@ -1264,24 +1304,14 @@ func closeCodexWebsocketSession(sess *codexWebsocketSession, reason string) {
 	lifecycle := sess.lifecycle
 	closer := sess.connCloser
 	sess.lifecycle = nil
-	sess.lifecycleModel = ""
-	sess.conn = nil
-	sess.connCloser = nil
-	sess.connCfg = nil
-	sess.hasConnCfg = false
-	sess.multiAgentV2OptimizedConn = nil
-	if sess.readerConn == conn {
-		sess.readerConn = nil
-	}
-	sessionID := sess.sessionID
+	sess.clearConnectionLocked()
 	sess.connMu.Unlock()
 
-	lastEvent := sess.getLastEventType(conn)
 	if conn != nil {
-		logCodexWebsocketDisconnectedWithLastEvent(sess, sessionID, authID, wsURL, reason, lastEvent, nil)
+		sess.logDisconnected(provider, conn, authID, wsURL, reason, nil)
 		if closer != nil {
 			if errClose := closer.Close(); errClose != nil {
-				log.Errorf("codex websockets executor: close websocket error: %v", errClose)
+				log.Errorf("%s websockets executor: close websocket error: %v", provider, errClose)
 			}
 		}
 	}
@@ -1300,10 +1330,6 @@ func sessionObjectKind(sess *codexWebsocketSession) string {
 	return "ephemeral"
 }
 
-func logCodexWebsocketConnected(sessionID string, authID string, wsURL string) {
-	logCodexWebsocketConnectedWithReused(nil, sessionID, authID, wsURL, false)
-}
-
 func logCodexWebsocketConnectedWithReused(sess *codexWebsocketSession, sessionID string, authID string, wsURL string, reused bool) {
 	sessionStr := strings.TrimSpace(sessionID)
 	sessionKind := sessionObjectKind(sess)
@@ -1312,10 +1338,6 @@ func logCodexWebsocketConnectedWithReused(sess *codexWebsocketSession, sessionID
 		return
 	}
 	log.Infof("codex websockets: upstream connected session=%s auth=%s url=%s session_object=%s reused=false", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind)
-}
-
-func logCodexWebsocketDisconnected(sessionID string, authID string, wsURL string, reason string, err error) {
-	logCodexWebsocketDisconnectedWithLastEvent(nil, sessionID, authID, wsURL, reason, "", err)
 }
 
 func isTerminalEvent(eventType string) bool {
@@ -1327,23 +1349,24 @@ func isTerminalEvent(eventType string) bool {
 	}
 }
 
-func logCodexWebsocketDisconnectedWithLastEvent(sess *codexWebsocketSession, sessionID string, authID string, wsURL string, reason string, lastEvent string, err error) {
-	sessionStr := strings.TrimSpace(sessionID)
+func (sess *codexWebsocketSession) logDisconnected(provider string, conn *websocket.Conn, authID, wsURL, reason string, err error) {
+	lastEvent := sess.getLastEventType(conn)
+	sessionStr := strings.TrimSpace(sess.sessionID)
 	sessionKind := sessionObjectKind(sess)
 	terminalStatus := isTerminalEvent(lastEvent)
 	if err != nil {
 		if lastEvent != "" {
-			log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus, err)
+			log.Infof("%s websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t err=%v", provider, sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus, err)
 			return
 		}
-		log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), err)
+		log.Infof("%s websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false err=%v", provider, sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), err)
 		return
 	}
 	if lastEvent != "" {
-		log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus)
+		log.Infof("%s websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t", provider, sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus)
 		return
 	}
-	log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason))
+	log.Infof("%s websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false", provider, sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason))
 }
 
 // CloseCodexWebsocketSessionsForAuthID closes all active Codex upstream websocket sessions
@@ -1404,6 +1427,6 @@ func closeCodexWebsocketSessionsInStoreForAuthID(store *codexWebsocketSessionSto
 	store.mu.Unlock()
 
 	for i := range toClose {
-		closeCodexWebsocketSession(toClose[i], reason)
+		toClose[i].close("codex", reason)
 	}
 }

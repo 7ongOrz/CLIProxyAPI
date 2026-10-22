@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -30,78 +32,103 @@ func (d *terminalCodexHomeDispatcher) RPopAuth(context.Context, string, string, 
 func (*terminalCodexHomeDispatcher) AbortAmbiguousDispatch() {}
 
 func TestHomeCodexTerminalStreamFailureUsesFreshDispatchOnNextRequest(t *testing.T) {
-	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-	var connections atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, errUpgrade := upgrader.Upgrade(w, r, nil)
-		if errUpgrade != nil {
-			t.Errorf("upgrade websocket: %v", errUpgrade)
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		if _, _, errRead := conn.ReadMessage(); errRead != nil {
-			return
-		}
-		if connections.Add(1) == 1 {
-			_ = conn.WriteJSON(map[string]any{"type": "response.created", "response": map[string]any{"id": "response-1"}})
-			_ = conn.WriteJSON(map[string]any{"type": "error", "status": http.StatusBadGateway, "error": map[string]any{"message": "terminal failure"}})
-		} else {
-			_ = conn.WriteJSON(map[string]any{"type": "response.completed", "response": map[string]any{"id": "response-2", "output": []any{}}})
-		}
-		for {
-			if _, _, errRead := conn.ReadMessage(); errRead != nil {
-				return
+	for _, test := range []struct {
+		name            string
+		responseCreated bool
+	}{
+		{name: "bootstrap"},
+		{name: "after bootstrap", responseCreated: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			var connections atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+				if errUpgrade != nil {
+					t.Errorf("upgrade websocket: %v", errUpgrade)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				if _, _, errRead := conn.ReadMessage(); errRead != nil {
+					return
+				}
+				if connections.Add(1) == 1 {
+					if test.responseCreated {
+						_ = conn.WriteJSON(map[string]any{"type": "response.created", "response": map[string]any{"id": "response-1"}})
+					}
+					status := http.StatusBadGateway
+					errorBody := map[string]any{"message": "terminal failure"}
+					if !test.responseCreated {
+						status = http.StatusBadRequest
+						errorBody["type"] = "invalid_request_error"
+					}
+					_ = conn.WriteJSON(map[string]any{"type": "error", "status": status, "error": errorBody})
+				} else {
+					_ = conn.WriteJSON(map[string]any{"type": "response.completed", "response": map[string]any{"id": "response-2", "output": []any{}}})
+				}
+				for {
+					if _, _, errRead := conn.ReadMessage(); errRead != nil {
+						return
+					}
+				}
+			}))
+			defer server.Close()
+
+			dispatcher := &terminalCodexHomeDispatcher{auth: cliproxyauth.Auth{
+				ID:       "home-codex",
+				Provider: "codex",
+				Status:   cliproxyauth.StatusActive,
+				Attributes: map[string]string{
+					"api_key":  "test-key",
+					"base_url": server.URL,
+				},
+			}}
+			manager := cliproxyauth.NewManager(nil, nil, nil)
+			manager.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
+			manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
+			manager.RegisterExecutor(NewCodexWebsocketsExecutor(&config.Config{}))
+
+			ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+			opts := cliproxyexecutor.Options{
+				Stream:         true,
+				SourceFormat:   sdktranslator.FormatOpenAIResponse,
+				ResponseFormat: sdktranslator.FormatOpenAIResponse,
+				Metadata: map[string]any{
+					cliproxyexecutor.ExecutionSessionMetadataKey: "terminal-home-session",
+				},
 			}
-		}
-	}))
-	defer server.Close()
+			request := cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"model":"gpt-5-codex","input":[]}`)}
 
-	dispatcher := &terminalCodexHomeDispatcher{auth: cliproxyauth.Auth{
-		ID:       "home-codex",
-		Provider: "codex",
-		Status:   cliproxyauth.StatusActive,
-		Attributes: map[string]string{
-			"api_key":  "test-key",
-			"base_url": server.URL,
-		},
-	}}
-	manager := cliproxyauth.NewManager(nil, nil, nil)
-	manager.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
-	manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
-	manager.RegisterExecutor(NewCodexWebsocketsExecutor(&config.Config{}))
+			first, errFirst := manager.ExecuteStream(ctx, []string{"codex"}, request, opts)
+			if errFirst != nil {
+				t.Fatalf("first ExecuteStream() error = %v", errFirst)
+			}
+			terminalDelivered := false
+			for chunk := range first.Chunks {
+				if bytes.Contains(chunk.Payload, []byte(`"type":"error"`)) && bytes.Contains(chunk.Payload, []byte("terminal failure")) {
+					terminalDelivered = true
+				}
+			}
+			if !terminalDelivered {
+				t.Fatal("terminal error frame was not delivered")
+			}
 
-	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
-	opts := cliproxyexecutor.Options{
-		Stream:         true,
-		SourceFormat:   sdktranslator.FormatOpenAIResponse,
-		ResponseFormat: sdktranslator.FormatOpenAIResponse,
-		Metadata: map[string]any{
-			cliproxyexecutor.ExecutionSessionMetadataKey: "terminal-home-session",
-		},
-	}
-	request := cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"model":"gpt-5-codex","input":[]}`)}
+			second, errSecond := manager.ExecuteStream(ctx, []string{"codex"}, request, opts)
+			if errSecond != nil {
+				t.Fatalf("second ExecuteStream() error = %v", errSecond)
+			}
+			for range second.Chunks {
+			}
+			if got := dispatcher.calls.Load(); got != 2 {
+				t.Fatalf("Home RPOP calls = %d, want 2 after terminal failure", got)
+			}
+			if got := connections.Load(); got != 2 {
+				t.Fatalf("websocket connections = %d, want 2", got)
+			}
 
-	first, errFirst := manager.ExecuteStream(ctx, []string{"codex"}, request, opts)
-	if errFirst != nil {
-		t.Fatalf("first ExecuteStream() error = %v", errFirst)
+			manager.CloseExecutionSession("terminal-home-session")
+		})
 	}
-	for range first.Chunks {
-	}
-
-	second, errSecond := manager.ExecuteStream(ctx, []string{"codex"}, request, opts)
-	if errSecond != nil {
-		t.Fatalf("second ExecuteStream() error = %v", errSecond)
-	}
-	for range second.Chunks {
-	}
-	if got := dispatcher.calls.Load(); got != 2 {
-		t.Fatalf("Home RPOP calls = %d, want 2 after terminal failure", got)
-	}
-	if got := connections.Load(); got != 2 {
-		t.Fatalf("websocket connections = %d, want 2", got)
-	}
-
-	manager.CloseExecutionSession("terminal-home-session")
 }
 
 func TestHomeCodexTerminalStreamFailureDeliversErrorWithoutRetry(t *testing.T) {
@@ -205,24 +232,34 @@ func TestHomeCodexTerminalStreamFailureDeliversErrorWithoutRetry(t *testing.T) {
 			if errFirst != nil {
 				t.Fatalf("first ExecuteStream() error = %v", errFirst)
 			}
-			var firstErr error
-			var firstPayloads int
+			var eventTypes []string
+			var terminalPayload []byte
+			var terminalStatus int
 			for chunk := range first.Chunks {
-				if len(chunk.Payload) > 0 {
-					firstPayloads++
-				}
 				if chunk.Err != nil {
-					firstErr = chunk.Err
+					t.Fatalf("stream transport error = %v, want the upstream terminal frame", chunk.Err)
+				}
+				if len(chunk.Payload) > 0 {
+					eventTypes = append(eventTypes, ojson.GetBytes(chunk.Payload, "type").String())
+					terminalPayload = chunk.Payload
+					terminalStatus = chunk.ResultStatusCode
 				}
 			}
-			if firstPayloads == 0 {
-				t.Fatal("first stream emitted 0 payloads, want response.created before terminal error")
+			if len(eventTypes) != 2 || eventTypes[0] != "response.created" || eventTypes[1] != tc.terminal["type"] {
+				t.Fatalf("stream events = %v, want response.created followed by %s", eventTypes, tc.terminal["type"])
 			}
-			if firstErr == nil {
-				t.Fatal("first stream error = nil, want terminal upstream error chunk")
+			if terminalStatus != tc.wantError {
+				t.Fatalf("terminal status = %d, want %d", terminalStatus, tc.wantError)
 			}
-			if statusErr, ok := firstErr.(interface{ StatusCode() int }); !ok || statusErr.StatusCode() != tc.wantError {
-				t.Fatalf("first stream error = %v (type %T), want status %d", firstErr, firstErr, tc.wantError)
+			messagePath := "error.message"
+			if tc.terminal["type"] == "response.failed" {
+				messagePath = "response.error.message"
+				if responseID := ojson.GetBytes(terminalPayload, "response.id").String(); responseID != "response-1" {
+					t.Fatalf("terminal response ID = %q, want response-1", responseID)
+				}
+			}
+			if message := ojson.GetBytes(terminalPayload, messagePath).String(); message != "terminal failure" {
+				t.Fatalf("terminal message = %q, want terminal failure", message)
 			}
 			if got := dispatcher.calls.Load(); got != 1 {
 				t.Fatalf("Home RPOP calls after first request = %d, want 1 (must not retry after response.created)", got)

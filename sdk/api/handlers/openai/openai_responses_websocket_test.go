@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -30,6 +31,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	requestlogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	codexexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -38,35 +40,45 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 type homeResponsesWebsocketDispatcher struct {
-	calls atomic.Int32
+	calls        atomic.Int32
+	authForModel func(string) *coreauth.Auth
 }
 
 func (*homeResponsesWebsocketDispatcher) HeartbeatOK() bool { return true }
 
-func (d *homeResponsesWebsocketDispatcher) RPopAuth(context.Context, string, string, http.Header, int) ([]byte, error) {
+func (d *homeResponsesWebsocketDispatcher) RPopAuth(_ context.Context, model string, _ string, _ http.Header, _ int) ([]byte, error) {
 	d.calls.Add(1)
-	return json.Marshal(coreauth.Auth{
+	auth := &coreauth.Auth{
 		ID:       "home-responses-websocket-auth",
 		Provider: "codex",
 		Status:   coreauth.StatusActive,
 		Attributes: map[string]string{
 			"websockets": "true",
 		},
-	})
+	}
+	if d.authForModel != nil {
+		auth = d.authForModel(model)
+	}
+	return json.Marshal(auth)
 }
 
 func (*homeResponsesWebsocketDispatcher) AbortAmbiguousDispatch() {}
 
 type homeResponsesWebsocketExecutor struct {
-	provider  string
-	calls     atomic.Int32
-	metadata  []map[string]any
-	payloads  [][]byte
-	responses [][]byte
-	mu        sync.Mutex
+	calls              atomic.Int32
+	metadata           []map[string]any
+	payloads           [][]byte
+	lifecycle          coreexecutor.ExecutionLifecycle
+	dropCalls          int
+	endLifecycleOnDrop bool
+	mu                 sync.Mutex
+	provider           string
+	responses          [][]byte
 }
 
 func (e *homeResponsesWebsocketExecutor) Identifier() string {
@@ -89,6 +101,7 @@ func (e *homeResponsesWebsocketExecutor) ExecuteStream(_ context.Context, _ *cor
 	if len(e.responses) >= call {
 		payload = e.responses[call-1]
 	}
+	e.lifecycle = opts.ExecutionLifecycle
 	e.mu.Unlock()
 	lifecycle, ok := opts.ExecutionLifecycle.(interface{ Retain() })
 	if ok {
@@ -98,6 +111,17 @@ func (e *homeResponsesWebsocketExecutor) ExecuteStream(_ context.Context, _ *cor
 	chunks <- coreexecutor.StreamChunk{Payload: payload}
 	close(chunks)
 	return &coreexecutor.StreamResult{Chunks: chunks}, nil
+}
+
+func (e *homeResponsesWebsocketExecutor) DropUpstreamSession(_ string, reason string) {
+	e.mu.Lock()
+	e.dropCalls++
+	lifecycle := e.lifecycle
+	endLifecycle := e.endLifecycleOnDrop
+	e.mu.Unlock()
+	if endLifecycle && lifecycle != nil {
+		lifecycle.End(reason)
+	}
 }
 
 func (*homeResponsesWebsocketExecutor) Refresh(context.Context, *coreauth.Auth) (*coreauth.Auth, error) {
@@ -115,13 +139,13 @@ func (*homeResponsesWebsocketExecutor) HttpRequest(context.Context, *coreauth.Au
 func TestResponsesWebsocketHomeSelectedAuthCallbackPinsAndReusesFirstSelection(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
+	const modelName = "home-control-plane-only-model"
 	dispatcher := &homeResponsesWebsocketDispatcher{}
 	executor := &homeResponsesWebsocketExecutor{}
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
 	manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
 	manager.RegisterExecutor(executor)
-	registry.GetGlobalRegistry().RegisterClient("home-responses-websocket-auth", "codex", []*registry.ModelInfo{{ID: "gpt-5.4"}})
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
@@ -142,8 +166,8 @@ func TestResponsesWebsocketHomeSelectedAuthCallbackPinsAndReusesFirstSelection(t
 	}()
 
 	requests := []string{
-		`{"type":"response.create","model":"gpt-5.4","input":[]}`,
-		`{"type":"response.create","model":"gpt-5.4","input":[]}`,
+		`{"type":"response.create","model":"` + modelName + `","input":[]}`,
+		`{"type":"response.create","model":"` + modelName + `","input":[]}`,
 	}
 	for index, request := range requests {
 		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
@@ -184,10 +208,155 @@ func TestResponsesWebsocketHomeSelectedAuthCallbackPinsAndReusesFirstSelection(t
 	}
 }
 
+func TestResponsesWebsocketHomeCompactKeepsPinnedUpstreamSession(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const modelName = "home-compact-pinned-model"
+	dispatcher := &homeResponsesWebsocketDispatcher{}
+	executor := &homeResponsesWebsocketExecutor{endLifecycleOnDrop: true}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+	manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
+	manager.RegisterExecutor(executor)
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
+
+	requests := []string{
+		`{"type":"response.create","model":"` + modelName + `","input":[]}`,
+		`{"type":"response.create","model":"` + modelName + `","previous_response_id":"home-response","input":[{"type":"context_compaction","encrypted_content":"summary"},{"type":"message","id":"msg-2"}]}`,
+	}
+	for index, request := range requests {
+		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
+			t.Fatalf("write websocket request %d: %v", index+1, errWrite)
+		}
+		_, payload, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Fatalf("read websocket response %d: %v", index+1, errRead)
+		}
+		if got := ojson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+			t.Fatalf("response %d type = %q, want %q: %s", index+1, got, wsEventTypeCompleted, payload)
+		}
+	}
+
+	executor.mu.Lock()
+	payloads := make([][]byte, len(executor.payloads))
+	for index := range executor.payloads {
+		payloads[index] = bytes.Clone(executor.payloads[index])
+	}
+	dropCalls := executor.dropCalls
+	executor.mu.Unlock()
+	if dropCalls != 0 {
+		t.Fatalf("upstream drop calls = %d, want 0 for pinned Home compact", dropCalls)
+	}
+	if got := dispatcher.calls.Load(); got != 1 {
+		t.Fatalf("Home RPOP calls = %d, want 1", got)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("executor payload count = %d, want 2", len(payloads))
+	}
+	if got := ojson.GetBytes(payloads[1], "input.0.type").String(); got != "context_compaction" {
+		t.Fatalf("compact input.0.type = %q, want context_compaction: %s", got, payloads[1])
+	}
+	if ojson.GetBytes(payloads[1], "previous_response_id").Exists() {
+		t.Fatalf("compact replacement retained previous_response_id: %s", payloads[1])
+	}
+}
+
+func TestResponsesWebsocketHomeProviderRouteRejectsUnsupportedCompactionReplay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const sourceModel = "home-route-source"
+	const targetModel = "claude-provider-route-target"
+	dispatcher := &homeResponsesWebsocketDispatcher{
+		authForModel: func(model string) *coreauth.Auth {
+			if model == targetModel {
+				return &coreauth.Auth{ID: "home-route-claude", Provider: "claude", Status: coreauth.StatusActive}
+			}
+			return &coreauth.Auth{
+				ID:         "home-route-codex",
+				Provider:   "codex",
+				Status:     coreauth.StatusActive,
+				Attributes: map[string]string{"websockets": "true"},
+			}
+		},
+	}
+	codexExecutor := &homeResponsesWebsocketExecutor{}
+	claudeExecutor := &websocketDirectCaptureExecutor{provider: "claude"}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+	manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
+	manager.RegisterExecutor(codexExecutor)
+	manager.RegisterExecutor(claudeExecutor)
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	base.SetModelRouterHost(&websocketProviderRouteHost{})
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
+
+	firstRequest := []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"input":[]}`, sourceModel))
+	if errWrite := conn.WriteMessage(websocket.TextMessage, firstRequest); errWrite != nil {
+		t.Fatalf("write first websocket request: %v", errWrite)
+	}
+	if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		t.Fatalf("read first websocket response: %v", errRead)
+	}
+
+	routedRequest := []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"home-response","route_to_claude":true,"input":[{"type":"context_compaction","encrypted_content":"summary"},{"type":"message","id":"msg-routed"}]}`, sourceModel))
+	if errWrite := conn.WriteMessage(websocket.TextMessage, routedRequest); errWrite != nil {
+		t.Fatalf("write routed websocket request: %v", errWrite)
+	}
+	_, response, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("read routed websocket response: %v", errRead)
+	}
+	if got := ojson.GetBytes(response, "type").String(); got != wsEventTypeError {
+		t.Fatalf("routed response type = %q, want %q: %s", got, wsEventTypeError, response)
+	}
+	if !strings.Contains(ojson.GetBytes(response, "error.message").String(), "does not support compacted transcript replay") {
+		t.Fatalf("routed compact error = %s", response)
+	}
+
+	payloads := claudeExecutor.Payloads()
+	if len(payloads) != 0 {
+		t.Fatalf("Claude received unsupported compact replay: %s", payloads[0])
+	}
+	codexExecutor.mu.Lock()
+	codexDropCalls := codexExecutor.dropCalls
+	codexExecutor.mu.Unlock()
+	if codexDropCalls != 0 {
+		t.Fatalf("Codex drop calls = %d, want 0 for routed Claude compact", codexDropCalls)
+	}
+}
+
 func TestWebsocketReplayCloseRequiresTypedSignal(t *testing.T) {
-	matched, payload := websocketClosePayloadForUpstreamError(responsesWebsocketHTTPReplayRequiredError())
+	matched, payload := websocketClosePayloadForUpstreamError(coreexecutor.NewUpstreamWebsocketReplayRequiredError())
 	if !matched || len(payload) == 0 {
 		t.Fatalf("typed replay signal matched=%t payload_len=%d, want close payload", matched, len(payload))
+	}
+	if matched, _ := websocketClosePayloadForUpstreamError(&coreexecutor.WebsocketTranscriptReplayError{Reason: "read_error"}); matched {
+		t.Fatal("transcript recovery requested a full HTTP replay")
 	}
 	spoofed := websocketPinnedFailoverStatusError{
 		status: http.StatusUpgradeRequired,
@@ -229,7 +398,7 @@ func TestResponsesWebsocketNativePassthroughRequiresImmediatelyPreviousAuth(t *t
 	}
 }
 
-func TestWriteWebsocketCloseForUpstreamErrorMirrorsMessageTooBig(t *testing.T) {
+func TestResponsesWebsocketWriterMirrorsUpstreamMessageTooBig(t *testing.T) {
 	tests := []struct {
 		name   string
 		err    error
@@ -270,12 +439,10 @@ func TestWriteWebsocketCloseForUpstreamErrorMirrorsMessageTooBig(t *testing.T) {
 					serverErr <- err
 					return
 				}
-				matched, errWrite := writeWebsocketCloseForUpstreamError(conn, tt.err)
+				defer func() { _ = conn.Close() }()
+				matched, errWrite := newResponsesWebsocketWriter(conn).closeForUpstreamError(tt.err)
 				if !matched && errWrite == nil {
 					errWrite = errors.New("message-too-big error did not match")
-				}
-				if errClose := conn.Close(); errWrite == nil {
-					errWrite = errClose
 				}
 				serverErr <- errWrite
 			}))
@@ -309,59 +476,6 @@ func TestWriteWebsocketCloseForUpstreamErrorMirrorsMessageTooBig(t *testing.T) {
 	}
 }
 
-func TestResponsesWebsocketWriterCloseDoesNotWaitForActiveDataWriter(t *testing.T) {
-	serverErrCh := make(chan error, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
-		if err != nil {
-			serverErrCh <- err
-			return
-		}
-		writer := newResponsesWebsocketWriter(conn)
-
-		// Holding writeMu models a data writer blocked inside WriteMessage. The
-		// upstream-close path must hard-close the socket instead of waiting for it.
-		writer.writeMu.Lock()
-		closeDone := make(chan error, 1)
-		go func() {
-			matched, errClose := writer.closeForUpstreamError(&websocket.CloseError{
-				Code: websocket.CloseMessageTooBig,
-				Text: "message too big",
-			})
-			if !matched && errClose == nil {
-				errClose = errors.New("message-too-big error did not match")
-			}
-			closeDone <- errClose
-		}()
-
-		select {
-		case errClose := <-closeDone:
-			writer.writeMu.Unlock()
-			serverErrCh <- errClose
-		case <-time.After(time.Second):
-			writer.writeMu.Unlock()
-			serverErrCh <- errors.New("close waited behind active data writer")
-		}
-	}))
-	defer server.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
-	if err = conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
-	}
-	if _, _, err = conn.ReadMessage(); err == nil {
-		t.Fatal("client read succeeded, want connection closure")
-	}
-	if errServer := <-serverErrCh; errServer != nil {
-		t.Fatalf("server error: %v", errServer)
-	}
-}
-
 func TestResponsesWebsocketGenericDisconnectDoesNotWaitForActiveDataWriter(t *testing.T) {
 	serverErrCh := make(chan error, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -378,7 +492,7 @@ func TestResponsesWebsocketGenericDisconnectDoesNotWaitForActiveDataWriter(t *te
 			writer.closeForUpstreamDisconnect(&websocket.CloseError{
 				Code: websocket.CloseAbnormalClosure,
 				Text: "unexpected EOF",
-			})
+			}, nil)
 			close(closeDone)
 		}()
 
@@ -502,12 +616,13 @@ func TestForwardResponsesWebsocketMirrorsMappedMessageTooBig(t *testing.T) {
 		}
 
 		h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
-		_, _, _, errMsg, errForward := h.forwardResponsesWebsocket(
+		_, errMsg, _, errForward := h.forwardResponsesWebsocket(
 			ctx,
 			newResponsesWebsocketWriter(conn),
 			func(...interface{}) {},
 			data,
 			errCh,
+			nil,
 			newInMemoryWebsocketTimelineLog(),
 			"session-1",
 		)
@@ -567,12 +682,13 @@ func TestForwardResponsesWebsocketMirrorsPayloadMessageTooBig(t *testing.T) {
 		close(errCh)
 
 		h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
-		_, _, _, errMsg, errForward := h.forwardResponsesWebsocket(
+		_, errMsg, _, errForward := h.forwardResponsesWebsocket(
 			ctx,
 			newResponsesWebsocketWriter(conn),
 			func(...interface{}) {},
 			data,
 			errCh,
+			nil,
 			newInMemoryWebsocketTimelineLog(),
 			"session-1",
 		)
@@ -612,6 +728,7 @@ func TestForwardResponsesWebsocketMirrorsPayloadMessageTooBig(t *testing.T) {
 }
 
 type websocketCaptureExecutor struct {
+	mu          sync.Mutex
 	streamCalls int
 	payloads    [][]byte
 	responses   [][]byte
@@ -645,21 +762,179 @@ type websocketProviderRouteHost struct{}
 func (*websocketProviderRouteHost) HasModelRouters() bool { return true }
 
 func (*websocketProviderRouteHost) RouteModel(_ context.Context, req pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
-	if !ojson.GetBytesNoCopy(req.Body, "route_to_claude").Bool() {
-		return pluginapi.ModelRouteResponse{}, false
+	for _, provider := range []string{"xai", "codex", "claude", "kimi", "meta", "openai-compatibility", "openai-compatible-custom"} {
+		if ojson.GetBytes(req.Body, "route_to_"+provider).Bool() {
+			return pluginapi.ModelRouteResponse{
+				Handled:     true,
+				TargetKind:  pluginapi.ModelRouteTargetProvider,
+				Target:      provider,
+				TargetModel: provider + "-provider-route-target",
+			}, true
+		}
 	}
-	return pluginapi.ModelRouteResponse{
-		Handled:     true,
-		TargetKind:  pluginapi.ModelRouteTargetProvider,
-		Target:      "claude",
-		TargetModel: "claude-provider-route-target",
-	}, true
+	return pluginapi.ModelRouteResponse{}, false
+}
+
+func readResponsesWebsocketTestMessage(t *testing.T, conn *websocket.Conn) (int, []byte, error) {
+	t.Helper()
+	if conn == nil {
+		t.Fatal("websocket connection is nil")
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set websocket read deadline: %v", err)
+	}
+	msgType, payload, err := conn.ReadMessage()
+	_ = conn.SetReadDeadline(time.Time{})
+	return msgType, payload, err
+}
+
+func sendResponsesWebsocketTestPrewarm(t *testing.T, conn *websocket.Conn, request string) string {
+	t.Helper()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	_, created, err := readResponsesWebsocketTestMessage(t, conn)
+	if err != nil || ojson.GetBytesNoCopy(created, "type").String() != "response.created" {
+		t.Fatalf("warmup creation = %s, err = %v", created, err)
+	}
+	parent := ojson.GetBytesNoCopy(created, "response.id").String()
+	_, completed, err := readResponsesWebsocketTestMessage(t, conn)
+	if err != nil || ojson.GetBytesNoCopy(completed, "type").String() != wsEventTypeCompleted ||
+		ojson.GetBytesNoCopy(completed, "response.id").String() != parent || !strings.HasPrefix(parent, "resp_prewarm_") {
+		t.Fatalf("warmup completion for %q = %s, err = %v", parent, completed, err)
+	}
+	if ojson.GetBytesNoCopy(completed, "response.output").Raw != "[]" || ojson.GetBytesNoCopy(completed, "response.usage.total_tokens").Int() != 0 {
+		t.Fatalf("unexpected output or usage from local prewarm: %s", completed)
+	}
+	return parent
+}
+
+func receiveResponsesWebsocketTestError(t *testing.T, ch <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server result")
+		return nil
+	}
+}
+
+func newResponsesWebsocketProviderTestConn(
+	t *testing.T,
+	codexExecutor coreauth.ProviderExecutor,
+	xaiExecutor coreauth.ProviderExecutor,
+	suffix string,
+) (*websocket.Conn, string, string) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(codexExecutor)
+	manager.RegisterExecutor(xaiExecutor)
+	codexModel := "codex-" + suffix
+	xaiModel := "xai-" + suffix
+	auths := []*coreauth.Auth{
+		{
+			ID:         "auth-" + codexModel,
+			Provider:   "codex",
+			Status:     coreauth.StatusActive,
+			Attributes: map[string]string{"websockets": "true"},
+		},
+		{
+			ID:         "auth-" + xaiModel,
+			Provider:   "xai",
+			Status:     coreauth.StatusActive,
+			Attributes: map[string]string{"websockets": "true"},
+		},
+	}
+	for _, auth := range auths {
+		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+			t.Fatalf("Register %s auth: %v", auth.Provider, errRegister)
+		}
+		model := codexModel
+		if auth.Provider == "xai" {
+			model = xaiModel
+		}
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	}
+	t.Cleanup(func() {
+		for _, auth := range auths {
+			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+		}
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn, codexModel, xaiModel
+}
+
+func readResponsesWebsocketTestEvent(t *testing.T, conn *websocket.Conn, want string) []byte {
+	t.Helper()
+	_, payload, err := readResponsesWebsocketTestMessage(t, conn)
+	if err != nil {
+		t.Fatalf("read %s: %v", want, err)
+	}
+	if got := ojson.GetBytesNoCopy(payload, "type").String(); got != want {
+		t.Fatalf("response type = %q, want %q: %s", got, want, payload)
+	}
+	return payload
+}
+
+func sendResponsesWebsocketTestRequest(t *testing.T, conn *websocket.Conn, request string, events ...string) []byte {
+	t.Helper()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		readResponsesWebsocketTestEvent(t, conn, event)
+	}
+	return readResponsesWebsocketTestEvent(t, conn, wsEventTypeCompleted)
+}
+
+func waitResponsesWebsocketReadyForDisconnect(t *testing.T, conn *websocket.Conn) <-chan error {
+	t.Helper()
+	pongCh := make(chan struct{}, 1)
+	conn.SetPongHandler(func(appData string) error {
+		if appData == "disconnect-ready" {
+			pongCh <- struct{}{}
+		}
+		return nil
+	})
+	readErrCh := make(chan error, 1)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	go func() {
+		_, _, errRead := conn.ReadMessage()
+		readErrCh <- errRead
+	}()
+	if errWrite := conn.WriteControl(websocket.PingMessage, []byte("disconnect-ready"), time.Now().Add(time.Second)); errWrite != nil {
+		t.Fatalf("write readiness ping: %v", errWrite)
+	}
+	select {
+	case <-pongCh:
+	case errRead := <-readErrCh:
+		t.Fatalf("websocket closed before disconnect: %v", errRead)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for readiness pong")
+	}
+	return readErrCh
 }
 
 type websocketCompactionCaptureExecutor struct {
-	mu             sync.Mutex
-	streamPayloads [][]byte
+	websocketCaptureExecutor
 	compactPayload []byte
+	dropReasons    []string
 }
 
 type orderedWebsocketSelector struct {
@@ -716,11 +991,15 @@ type websocketDirectCaptureExecutor struct {
 	provider                  string
 	streamItems               bool
 	failStatus                int
+	failWebsocketStatus       int
 	authIDs                   []string
 	callerScopes              []string
 	models                    []string
 	payloads                  [][]byte
+	downstreamWebsocket       []bool
 	requiredUpstreamWebsocket []bool
+	started                   chan struct{}
+	release                   <-chan struct{}
 	done                      chan struct{}
 	doneOnce                  sync.Once
 }
@@ -733,6 +1012,22 @@ type websocketCanonicalRollbackExecutor struct {
 	failErr error
 }
 
+type websocketReplayAttempt struct {
+	chunks []coreexecutor.StreamChunk
+	err    error
+}
+
+type websocketGenerationReplayExecutor struct {
+	websocketCaptureExecutor
+	generation uint64
+	attempts   []websocketReplayAttempt
+}
+
+type websocketGenerationDropExecutor struct {
+	*websocketGenerationReplayExecutor
+	dropCalls int
+}
+
 type websocketPinnedFailoverStatusError struct {
 	status int
 	msg    string
@@ -741,6 +1036,114 @@ type websocketPinnedFailoverStatusError struct {
 func (e websocketPinnedFailoverStatusError) Error() string { return e.msg }
 
 func (e websocketPinnedFailoverStatusError) StatusCode() int { return e.status }
+
+func (e *websocketGenerationReplayExecutor) Identifier() string { return "codex" }
+
+func (e *websocketGenerationReplayExecutor) UpstreamGeneration(string) uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.generation
+}
+
+func (e *websocketGenerationReplayExecutor) BumpGeneration() {
+	e.mu.Lock()
+	e.generation++
+	e.mu.Unlock()
+}
+
+func (e *websocketGenerationDropExecutor) DropUpstreamSession(string, string) {
+	e.mu.Lock()
+	e.generation++
+	e.dropCalls++
+	e.mu.Unlock()
+}
+
+func (e *websocketGenerationDropExecutor) DropCalls() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.dropCalls
+}
+
+func (e *websocketGenerationReplayExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	e.mu.Lock()
+	index := len(e.payloads)
+	e.payloads = append(e.payloads, bytes.Clone(req.Payload))
+	e.mu.Unlock()
+
+	if index >= len(e.attempts) {
+		return nil, fmt.Errorf("unexpected upstream attempt %d", index+1)
+	}
+	attempt := e.attempts[index]
+	if attempt.err != nil {
+		return nil, attempt.err
+	}
+	chunks := make(chan coreexecutor.StreamChunk, len(attempt.chunks))
+	for _, chunk := range attempt.chunks {
+		chunks <- chunk
+	}
+	close(chunks)
+	return &coreexecutor.StreamResult{Chunks: chunks}, nil
+}
+
+func websocketReplaySuccess(n int) websocketReplayAttempt {
+	item := fmt.Sprintf(`{"type":"message","role":"assistant","id":"out-%d","content":[{"type":"output_text","text":"ok"}]}`, n)
+	return websocketReplayAttempt{chunks: []coreexecutor.StreamChunk{
+		{Payload: []byte(`{"type":"response.output_item.done","output_index":0,"item":` + item + `}`)},
+		{Payload: []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp-%d","output":[%s]}}`, n, item))},
+	}}
+}
+
+func (e *websocketGenerationReplayExecutor) Payloads() [][]byte {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([][]byte, len(e.payloads))
+	for i := range e.payloads {
+		out[i] = bytes.Clone(e.payloads[i])
+	}
+	return out
+}
+
+func newResponsesWebsocketReplayTestConn(t *testing.T, executor coreauth.ProviderExecutor) *websocket.Conn {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{
+		ID:         "auth-codex",
+		Provider:   executor.Identifier(),
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"websockets": "true"},
+	}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("Register auth: %v", err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+		"User-Agent": []string{"codex_cli_rs/1.0"},
+		"Session-Id": []string{t.Name()},
+	})
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	t.Cleanup(func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Errorf("close websocket: %v", errClose)
+		}
+	})
+	return conn
+}
 
 func (e *websocketBootstrapFallbackExecutor) Identifier() string { return "test-provider" }
 
@@ -822,6 +1225,7 @@ func (e *websocketDirectCaptureExecutor) ExecuteStream(ctx context.Context, auth
 	if auth != nil {
 		authID = auth.ID
 	}
+	downstreamWebsocket := coreexecutor.DownstreamWebsocket(ctx)
 	e.mu.Lock()
 	e.authIDs = append(e.authIDs, authID)
 	if opts.WebsocketCallerScope != nil {
@@ -829,10 +1233,26 @@ func (e *websocketDirectCaptureExecutor) ExecuteStream(ctx context.Context, auth
 	}
 	e.models = append(e.models, req.Model)
 	e.payloads = append(e.payloads, bytes.Clone(req.Payload))
+	e.downstreamWebsocket = append(e.downstreamWebsocket, downstreamWebsocket)
 	e.requiredUpstreamWebsocket = append(e.requiredUpstreamWebsocket, coreexecutor.RequiredUpstreamWebsocket(ctx))
 	count := len(e.payloads)
 	failStatus := e.failStatus
+	if downstreamWebsocket && e.failWebsocketStatus > 0 {
+		failStatus = e.failWebsocketStatus
+	}
+	started := e.started
+	release := e.release
 	e.mu.Unlock()
+
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		<-release
+	}
 
 	chunks := make(chan coreexecutor.StreamChunk, 2)
 	if failStatus > 0 {
@@ -899,6 +1319,12 @@ func (e *websocketDirectCaptureExecutor) RequiredUpstreamWebsocketFlags() []bool
 	return append([]bool(nil), e.requiredUpstreamWebsocket...)
 }
 
+func (e *websocketDirectCaptureExecutor) DownstreamWebsocketFlags() []bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]bool(nil), e.downstreamWebsocket...)
+}
+
 func (e *websocketCanonicalRollbackExecutor) Identifier() string { return "xai" }
 
 func (e *websocketCanonicalRollbackExecutor) Execute(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
@@ -953,10 +1379,45 @@ func (e *websocketCanonicalRollbackExecutor) Payloads() [][]byte {
 }
 
 type websocketUpstreamDisconnectExecutor struct {
-	mu         sync.Mutex
-	provider   string
-	subscribed chan string
-	sessions   map[string]chan error
+	mu                    sync.Mutex
+	provider              string
+	subscribed            chan string
+	sessions              map[string]chan error
+	generations           map[string]uint64
+	payloads              [][]byte
+	nextDisconnectReady   chan<- struct{}
+	nextDisconnectRelease <-chan struct{}
+}
+
+type websocketUpstreamDisconnectTestEvent struct {
+	cause      error
+	generation uint64
+	ready      chan<- struct{}
+	release    <-chan struct{}
+}
+
+func (e websocketUpstreamDisconnectTestEvent) Error() string {
+	if e.cause == nil {
+		return "upstream websocket disconnected"
+	}
+	return e.cause.Error()
+}
+
+func (e websocketUpstreamDisconnectTestEvent) Unwrap() error {
+	return e.cause
+}
+
+func (e websocketUpstreamDisconnectTestEvent) UpstreamDisconnectGeneration() uint64 {
+	if e.ready != nil {
+		select {
+		case e.ready <- struct{}{}:
+		default:
+		}
+	}
+	if e.release != nil {
+		<-e.release
+	}
+	return e.generation
 }
 
 func (e *websocketUpstreamDisconnectExecutor) Identifier() string {
@@ -992,31 +1453,71 @@ func (e *websocketUpstreamDisconnectExecutor) UpstreamDisconnectChan(sessionID s
 	return ch
 }
 
-func (e *websocketUpstreamDisconnectExecutor) TriggerDisconnect(sessionID string, err error) {
+func (e *websocketUpstreamDisconnectExecutor) UpstreamDisconnectGeneration(sessionID string) uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.generations[strings.TrimSpace(sessionID)]
+}
+
+func (e *websocketUpstreamDisconnectExecutor) DelayNextDisconnect(ready chan<- struct{}, release <-chan struct{}) {
+	e.mu.Lock()
+	e.nextDisconnectReady = ready
+	e.nextDisconnectRelease = release
+	e.mu.Unlock()
+}
+
+func (e *websocketUpstreamDisconnectExecutor) TriggerDisconnect(sessionID string, err error) bool {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
-		return
+		return false
 	}
 	e.mu.Lock()
 	ch := e.sessions[sessionID]
-	delete(e.sessions, sessionID)
+	if e.generations == nil {
+		e.generations = make(map[string]uint64)
+	}
+	e.generations[sessionID]++
+	event := websocketUpstreamDisconnectTestEvent{
+		cause:      err,
+		generation: e.generations[sessionID],
+		ready:      e.nextDisconnectReady,
+		release:    e.nextDisconnectRelease,
+	}
+	e.nextDisconnectReady = nil
+	e.nextDisconnectRelease = nil
 	e.mu.Unlock()
 	if ch == nil {
-		return
+		return false
 	}
 	select {
-	case ch <- err:
+	case ch <- event:
+		return true
 	default:
 	}
-	close(ch)
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- event:
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *websocketUpstreamDisconnectExecutor) Execute(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
 	return coreexecutor.Response{}, errors.New("not implemented")
 }
 
-func (e *websocketUpstreamDisconnectExecutor) ExecuteStream(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (*coreexecutor.StreamResult, error) {
-	return nil, errors.New("not implemented")
+func (e *websocketUpstreamDisconnectExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	e.mu.Lock()
+	e.payloads = append(e.payloads, bytes.Clone(req.Payload))
+	e.mu.Unlock()
+	chunks := make(chan coreexecutor.StreamChunk, 1)
+	chunks <- coreexecutor.StreamChunk{Payload: []byte(`{"type":"response.completed","response":{"id":"resp-upstream","output":[{"type":"message","id":"out-upstream"}]}}`)}
+	close(chunks)
+	return &coreexecutor.StreamResult{Chunks: chunks}, nil
 }
 
 func (e *websocketUpstreamDisconnectExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
@@ -1029,6 +1530,16 @@ func (e *websocketUpstreamDisconnectExecutor) CountTokens(context.Context, *core
 
 func (e *websocketUpstreamDisconnectExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
 	return nil, errors.New("not implemented")
+}
+
+func (e *websocketUpstreamDisconnectExecutor) Payloads() [][]byte {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([][]byte, len(e.payloads))
+	for i := range e.payloads {
+		out[i] = bytes.Clone(e.payloads[i])
+	}
+	return out
 }
 
 func (e *websocketAuthCaptureExecutor) Identifier() string { return "test-provider" }
@@ -1152,6 +1663,8 @@ func (e *websocketCaptureExecutor) Execute(context.Context, *coreauth.Auth, core
 }
 
 func (e *websocketCaptureExecutor) ExecuteStream(_ context.Context, auth *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.streamCalls++
 	e.payloads = append(e.payloads, bytes.Clone(req.Payload))
 	if auth != nil {
@@ -1179,7 +1692,9 @@ func (e *websocketCaptureExecutor) HttpRequest(context.Context, *coreauth.Auth, 
 	return nil, errors.New("not implemented")
 }
 
-func (e *websocketCompactionCaptureExecutor) Identifier() string { return "test-provider" }
+func (*websocketCompactionCaptureExecutor) Identifier() string {
+	return "codex"
+}
 
 func (e *websocketCompactionCaptureExecutor) Execute(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 	e.mu.Lock()
@@ -1191,44 +1706,16 @@ func (e *websocketCompactionCaptureExecutor) Execute(_ context.Context, _ *corea
 	return coreexecutor.Response{Payload: []byte(`{"id":"cmp-1","object":"response.compaction"}`)}, nil
 }
 
-func (e *websocketCompactionCaptureExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+func (e *websocketCompactionCaptureExecutor) DropUpstreamSession(_ string, reason string) {
 	e.mu.Lock()
-	callIndex := len(e.streamPayloads)
-	e.streamPayloads = append(e.streamPayloads, bytes.Clone(req.Payload))
-	e.mu.Unlock()
-
-	var payload []byte
-	switch callIndex {
-	case 0:
-		payload = []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"tool"}]}}`)
-	case 1:
-		payload = []byte(`{"type":"response.completed","response":{"id":"resp-2","output":[{"type":"message","id":"assistant-1"}]}}`)
-	default:
-		payload = []byte(`{"type":"response.completed","response":{"id":"resp-3","output":[{"type":"message","id":"assistant-2"}]}}`)
-	}
-
-	chunks := make(chan coreexecutor.StreamChunk, 1)
-	chunks <- coreexecutor.StreamChunk{Payload: payload}
-	close(chunks)
-	return &coreexecutor.StreamResult{Chunks: chunks}, nil
-}
-
-func (e *websocketCompactionCaptureExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
-	return auth, nil
-}
-
-func (e *websocketCompactionCaptureExecutor) CountTokens(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
-	return coreexecutor.Response{}, errors.New("not implemented")
-}
-
-func (e *websocketCompactionCaptureExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
-	return nil, errors.New("not implemented")
+	defer e.mu.Unlock()
+	e.dropReasons = append(e.dropReasons, strings.TrimSpace(reason))
 }
 
 func TestNormalizeResponsesWebsocketRequestCreate(t *testing.T) {
 	raw := []byte(`{"type":"response.create","model":"test-model","stream":false,"input":[{"type":"message","id":"msg-1"}]}`)
 
-	normalized, last, errMsg := normalizeResponsesWebsocketRequest(raw, nil, nil)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, nil, nil, true)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -1240,9 +1727,6 @@ func TestNormalizeResponsesWebsocketRequestCreate(t *testing.T) {
 	}
 	if ojson.GetBytesNoCopy(normalized, "model").String() != "test-model" {
 		t.Fatalf("unexpected model: %s", ojson.GetBytesNoCopy(normalized, "model").String())
-	}
-	if !bytes.Equal(last, normalized) {
-		t.Fatalf("last request snapshot should match normalized request")
 	}
 }
 
@@ -1273,12 +1757,12 @@ func TestNormalizeResponseSubsequentRequestBoundsTranscriptAllocations(t *testin
 	result := testing.Benchmark(func(b *testing.B) {
 		b.ReportAllocs()
 		for index := 0; index < b.N; index++ {
-			normalized, next, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, false, false)
+			normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, false)
 			if errMsg != nil {
 				b.Fatalf("unexpected error: %v", errMsg.Error)
 			}
 			runtime.KeepAlive(normalized)
-			runtime.KeepAlive(next)
+			runtime.KeepAlive(responsesWebsocketSnapshotWithoutCompactionTriggers(normalized))
 		}
 	})
 
@@ -1314,15 +1798,16 @@ func TestResponsesWebsocketFallbackTurnBoundsTranscriptAllocations(t *testing.T)
 	raw := []byte(`{"type":"response.create","input":[{"type":"message","role":"user","id":"user-next","content":"continue"}]}`)
 	inputBytes := len(lastRequest) + len(lastResponseOutput) + len(raw)
 
+	var cache responsesWebsocketToolCache
 	result := testing.Benchmark(func(b *testing.B) {
 		b.ReportAllocs()
 		for index := 0; index < b.N; index++ {
-			requestJSON, _, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, false, false)
+			requestJSON, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, false)
 			if errMsg != nil {
 				b.Fatalf("unexpected error: %v", errMsg.Error)
 			}
-			requestJSON, turn := prepareResponsesWebsocketFallbackTurn("allocation-session", requestJSON)
-			runtime.KeepAlive(requestJSON)
+			requestJSON, turn := cache.prepareFallbackTurn(requestJSON, false)
+			runtime.KeepAlive(responsesWebsocketSnapshotWithoutCompactionTriggers(requestJSON))
 			runtime.KeepAlive(turn)
 		}
 	})
@@ -1336,6 +1821,7 @@ func TestResponsesWebsocketFallbackTurnBoundsTranscriptAllocations(t *testing.T)
 }
 
 func TestResponsesWebsocketToolCacheScansDoNotCopyLargePayloads(t *testing.T) {
+	var cache responsesWebsocketToolCache
 	const maxAllocatedBytes = 256 << 10
 	padding := strings.Repeat("x", 4<<20)
 
@@ -1347,7 +1833,7 @@ func TestResponsesWebsocketToolCacheScansDoNotCopyLargePayloads(t *testing.T) {
 		result := testing.Benchmark(func(b *testing.B) {
 			b.ReportAllocs()
 			for index := 0; index < b.N; index++ {
-				payload, turn := prepareResponsesWebsocketFallbackTurn("large-request-session", requestPayload)
+				payload, turn := cache.prepareFallbackTurn(requestPayload, false)
 				runtime.KeepAlive(payload)
 				runtime.KeepAlive(turn)
 			}
@@ -1363,11 +1849,11 @@ func TestResponsesWebsocketToolCacheScansDoNotCopyLargePayloads(t *testing.T) {
 		padding,
 	))
 	t.Run("response", func(t *testing.T) {
-		turn := newResponsesWebsocketToolCacheTurn("large-response-session")
+		turn := cache.beginTurn(false)
 		result := testing.Benchmark(func(b *testing.B) {
 			b.ReportAllocs()
 			for index := 0; index < b.N; index++ {
-				turn.recordResponse(responsePayload)
+				turn.recordSnapshot(ojson.GetBytesNoCopy(responsePayload, "response.output"))
 				runtime.KeepAlive(turn)
 			}
 		})
@@ -1379,31 +1865,32 @@ func TestResponsesWebsocketToolCacheScansDoNotCopyLargePayloads(t *testing.T) {
 }
 
 func TestResponsesWebsocketToolCacheScanPreservesJSONRequestSemantics(t *testing.T) {
+	var cache responsesWebsocketToolCache
 	t.Run("rejects trailing data", func(t *testing.T) {
 		payload := []byte(`{"input":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"lookup","arguments":"{}"}]} trailing`)
-		repaired, turn := prepareResponsesWebsocketFallbackTurn("trailing-data-session", payload)
+		repaired, turn := cache.prepareFallbackTurn(payload, false)
 		if !bytes.Equal(repaired, payload) {
 			t.Fatalf("repaired payload = %s, want original malformed payload", repaired)
 		}
-		if len(turn.calls) != 0 || len(turn.outputs) != 0 {
-			t.Fatalf("malformed payload recorded calls=%d outputs=%d, want none", len(turn.calls), len(turn.outputs))
+		if len(turn.calls.byID) != 0 || len(turn.outputs.byID) != 0 {
+			t.Fatalf("malformed payload recorded calls=%d outputs=%d, want none", len(turn.calls.byID), len(turn.outputs.byID))
 		}
 	})
 
 	t.Run("uses last duplicate input", func(t *testing.T) {
 		payload := []byte(`{"input":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"lookup","arguments":"{}"}],"input":[{"type":"message","id":"message-1","role":"user","content":"hello"}]}`)
-		repaired, turn := prepareResponsesWebsocketFallbackTurn("duplicate-input-session", payload)
+		repaired, turn := cache.prepareFallbackTurn(payload, false)
 		if !bytes.Equal(repaired, payload) {
 			t.Fatalf("repaired payload = %s, want original payload", repaired)
 		}
-		if len(turn.calls) != 0 || len(turn.outputs) != 0 {
-			t.Fatalf("duplicate input recorded calls=%d outputs=%d from the shadowed value, want none", len(turn.calls), len(turn.outputs))
+		if len(turn.calls.byID) != 0 || len(turn.outputs.byID) != 0 {
+			t.Fatalf("duplicate input recorded calls=%d outputs=%d from the shadowed value, want none", len(turn.calls.byID), len(turn.outputs.byID))
 		}
 	})
 
 	t.Run("repairs last case-insensitive duplicate input", func(t *testing.T) {
 		payload := []byte(`{"input":[{"type":"message","id":"shadowed","role":"user","content":"ignore"}],"INPUT":[{"type":"function_call_output","id":"fco-1","call_id":"missing-call","output":"orphan"}]}`)
-		repaired, _ := prepareResponsesWebsocketFallbackTurn("duplicate-case-input-session", payload)
+		repaired, _ := cache.prepareFallbackTurn(payload, false)
 		var request struct {
 			Input []json.RawMessage `json:"input"`
 		}
@@ -1417,7 +1904,7 @@ func TestResponsesWebsocketToolCacheScanPreservesJSONRequestSemantics(t *testing
 
 	t.Run("repairs last exact duplicate input", func(t *testing.T) {
 		payload := []byte(`{"input":[{"type":"message","id":"shadowed","role":"user","content":"ignore"}],"input":[{"type":"function_call_output","id":"fco-1","call_id":"missing-call","output":"orphan"}]}`)
-		repaired, _ := prepareResponsesWebsocketFallbackTurn("duplicate-exact-input-session", payload)
+		repaired, _ := cache.prepareFallbackTurn(payload, false)
 		var request struct {
 			Input []json.RawMessage `json:"input"`
 		}
@@ -1431,20 +1918,12 @@ func TestResponsesWebsocketToolCacheScanPreservesJSONRequestSemantics(t *testing
 
 	t.Run("rejects invalid earlier duplicate input", func(t *testing.T) {
 		payload := []byte(`{"input":{},"input":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"lookup","arguments":"{}"},{"type":"function_call_output","id":"fco-1","call_id":"call-1","output":"ok"}]}`)
-		repaired, turn := prepareResponsesWebsocketFallbackTurn("invalid-duplicate-input-session", payload)
+		repaired, turn := cache.prepareFallbackTurn(payload, false)
 		if !bytes.Equal(repaired, payload) {
 			t.Fatalf("repaired payload = %s, want original payload with invalid duplicate input", repaired)
 		}
-		if len(turn.calls) != 0 || len(turn.outputs) != 0 {
-			t.Fatalf("invalid duplicate input recorded calls=%d outputs=%d, want none", len(turn.calls), len(turn.outputs))
-		}
-	})
-
-	t.Run("uses last duplicate previous response id", func(t *testing.T) {
-		payload := []byte(`{"previous_response_id":"resp-first","previous_response_id":null,"input":[{"type":"function_call_output","id":"fco-1","call_id":"missing-call","output":"orphan"}]}`)
-		repaired, _ := prepareResponsesWebsocketFallbackTurn("duplicate-previous-response-session", payload)
-		if inputCount := ojson.GetBytesNoCopy(repaired, "input.#").Int(); inputCount != 0 {
-			t.Fatalf("repaired input count = %d, want 0 when the last previous_response_id is null", inputCount)
+		if len(turn.calls.byID) != 0 || len(turn.outputs.byID) != 0 {
+			t.Fatalf("invalid duplicate input recorded calls=%d outputs=%d, want none", len(turn.calls.byID), len(turn.outputs.byID))
 		}
 	})
 }
@@ -1457,7 +1936,7 @@ func TestNormalizeResponsesWebsocketRequestCreateWithHistory(t *testing.T) {
 	]`)
 	raw := []byte(`{"type":"response.create","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`)
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -1478,121 +1957,39 @@ func TestNormalizeResponsesWebsocketRequestCreateWithHistory(t *testing.T) {
 		input[3].Get("id").String() != "tool-out-1" {
 		t.Fatalf("unexpected merged input order")
 	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized request")
-	}
 }
 
-func TestNormalizeResponsesWebsocketRequestWithPreviousResponseIDIncremental(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"instructions":"be helpful","input":[{"type":"message","id":"msg-1"}]}`)
+func TestNormalizeResponsesWebsocketRequestTreatsCodexFullCreateAsReplacement(t *testing.T) {
+	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","role":"user","id":"msg-1","content":"original prompt"}]}`)
 	lastResponseOutput := []byte(`[
-		{"type":"function_call","id":"fc-1","call_id":"call-1"},
-		{"type":"message","id":"assistant-1"}
+		{"type":"message","role":"assistant","id":"assistant-1","content":"original answer"}
 	]`)
-	raw := []byte(`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`)
+	raw := []byte(`{
+		"type":"response.create",
+		"model":"test-model",
+		"input":[{"type":"message","role":"user","id":"msg-edited","content":"edited prompt"}],
+		"tools":[],
+		"tool_choice":"auto",
+		"parallel_tool_calls":true,
+		"store":false,
+		"stream":true,
+		"include":[],
+		"client_metadata":{
+			"x-codex-installation-id":"install-1",
+			"x-codex-window-id":"thread-1:0"
+		}
+	}`)
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, true, false)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, false)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
-	if ojson.GetBytesNoCopy(normalized, "type").Exists() {
-		t.Fatalf("normalized request must not include type field")
+	if ojson.GetBytes(normalized, "previous_response_id").Exists() {
+		t.Fatalf("full Codex create must not reuse previous_response_id: %s", normalized)
 	}
-	if ojson.GetBytesNoCopy(normalized, "previous_response_id").String() != "resp-1" {
-		t.Fatalf("previous_response_id must be preserved in incremental mode")
-	}
-	input := ojson.GetBytesNoCopy(normalized, "input").Array()
-	if len(input) != 1 {
-		t.Fatalf("incremental input len = %d, want 1", len(input))
-	}
-	if input[0].Get("id").String() != "tool-out-1" {
-		t.Fatalf("unexpected incremental input item id: %s", input[0].Get("id").String())
-	}
-	if ojson.GetBytesNoCopy(normalized, "model").String() != "test-model" {
-		t.Fatalf("unexpected model: %s", ojson.GetBytesNoCopy(normalized, "model").String())
-	}
-	if ojson.GetBytesNoCopy(normalized, "instructions").String() != "be helpful" {
-		t.Fatalf("unexpected instructions: %s", ojson.GetBytesNoCopy(normalized, "instructions").String())
-	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized request")
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestInjectsPreviousResponseIDForIncremental(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"instructions":"be helpful","input":[{"type":"message","id":"msg-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"function_call","id":"fc-1","call_id":"call-1"},
-		{"type":"message","id":"assistant-1"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`)
-
-	normalized, next, errMsg := normalizeResponsesWebsocketRequestWithLastResponseID(raw, lastRequest, lastResponseOutput, "resp-1", true, false)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	if got := ojson.GetBytesNoCopy(normalized, "previous_response_id").String(); got != "resp-1" {
-		t.Fatalf("previous_response_id = %q, want resp-1", got)
-	}
-	input := ojson.GetBytesNoCopy(normalized, "input").Array()
-	if len(input) != 1 {
-		t.Fatalf("incremental input len = %d, want 1: %s", len(input), normalized)
-	}
-	if input[0].Get("id").String() != "tool-out-1" {
-		t.Fatalf("unexpected incremental input item id: %s", input[0].Get("id").String())
-	}
-	if ojson.GetBytesNoCopy(normalized, "model").String() != "test-model" {
-		t.Fatalf("unexpected model: %s", ojson.GetBytesNoCopy(normalized, "model").String())
-	}
-	if ojson.GetBytesNoCopy(normalized, "instructions").String() != "be helpful" {
-		t.Fatalf("unexpected instructions: %s", ojson.GetBytesNoCopy(normalized, "instructions").String())
-	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized request")
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestInjectsPreviousResponseIDWhenPendingOutputIsPresent(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"instructions":"be helpful","input":[{"type":"message","id":"msg-1"}]}`)
-	lastResponseOutput := []byte(`[]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequestWithIncrementalState(raw, lastRequest, lastResponseOutput, "resp-1", []string{"call-1"}, true, false)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	if got := ojson.GetBytesNoCopy(normalized, "previous_response_id").String(); got != "resp-1" {
-		t.Fatalf("previous_response_id = %q, want resp-1", got)
-	}
-	input := ojson.GetBytesNoCopy(normalized, "input").Array()
-	if len(input) != 1 || input[0].Get("id").String() != "tool-out-1" {
-		t.Fatalf("unexpected incremental input: %s", normalized)
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestSkipsPreviousResponseIDWhenPendingOutputIsMissing(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"instructions":"be helpful","input":[{"type":"message","id":"msg-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"function_call","id":"fc-1","call_id":"call-1"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"message","role":"user","id":"summary-1","content":"compacted summary"}]}`)
-
-	normalized, next, errMsg := normalizeResponsesWebsocketRequestWithIncrementalState(raw, lastRequest, lastResponseOutput, "resp-1", []string{"call-1"}, true, false)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	if ojson.GetBytesNoCopy(normalized, "previous_response_id").Exists() {
-		t.Fatalf("previous_response_id must not be injected when pending tool output is missing: %s", normalized)
-	}
-	input := ojson.GetBytesNoCopy(normalized, "input").Array()
-	if len(input) != 1 {
-		t.Fatalf("replacement input len = %d, want 1: %s", len(input), normalized)
-	}
-	if input[0].Get("id").String() != "summary-1" {
-		t.Fatalf("unexpected replacement input: %s", normalized)
-	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized request")
+	input := ojson.GetBytes(normalized, "input").Array()
+	if len(input) != 1 || input[0].Get("id").String() != "msg-edited" {
+		t.Fatalf("full Codex create must replace stale transcript: %s", normalized)
 	}
 }
 
@@ -1603,7 +2000,7 @@ func TestNormalizeResponsesWebsocketRequestReplacesTranscriptWhenPendingOutputIs
 	]`)
 	raw := []byte(`{"type":"response.create","input":[{"type":"message","role":"user","id":"summary-1","content":"compacted summary"}]}`)
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequestWithIncrementalState(raw, lastRequest, lastResponseOutput, "resp-1", []string{"call-1"}, false, false)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, false)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -1620,9 +2017,6 @@ func TestNormalizeResponsesWebsocketRequestReplacesTranscriptWhenPendingOutputIs
 	if got := ojson.GetBytesNoCopy(normalized, "instructions").String(); got != "be helpful" {
 		t.Fatalf("instructions = %q, want be helpful", got)
 	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized request")
-	}
 }
 
 func TestNormalizeResponsesWebsocketRequestMergesWhenPendingOutputIsPresentWithoutIncrementalUpstream(t *testing.T) {
@@ -1632,7 +2026,7 @@ func TestNormalizeResponsesWebsocketRequestMergesWhenPendingOutputIsPresentWitho
 	]`)
 	raw := []byte(`{"type":"response.create","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`)
 
-	normalized, _, errMsg := normalizeResponsesWebsocketRequestWithIncrementalState(raw, lastRequest, lastResponseOutput, "resp-1", []string{"call-1"}, false, false)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, false)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -1660,7 +2054,7 @@ func TestNormalizeResponsesWebsocketRequestReplacesCodexLocalCompactionTranscrip
 		{"role":"user","id":"incoming-user","content":"continue the task"}
 	],"parallel_tool_calls":true,"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}}`, codexLocalCompactionSummaryPrefix+"\nThe compacted summary."))
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, false, false)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, false)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -1709,9 +2103,6 @@ func TestNormalizeResponsesWebsocketRequestReplacesCodexLocalCompactionTranscrip
 	if got := ojson.GetBytesNoCopy(normalized, "client_metadata.ws_request_header_x_openai_internal_codex_responses_lite").String(); got != "true" {
 		t.Fatalf("Responses Lite client metadata = %q, want true: %s", got, normalized)
 	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized request")
-	}
 }
 
 func TestShouldReplaceWebsocketTranscriptCodexLocalCompactionSemantics(t *testing.T) {
@@ -1720,7 +2111,7 @@ func TestShouldReplaceWebsocketTranscriptCodexLocalCompactionSemantics(t *testin
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"retained context"}]},
 		{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}
 	]`, codexLocalCompactionSummaryPrefix+"\nSummary body."))
-	if !shouldReplaceWebsocketTranscript([]byte(`{"type":"response.create"}`), compactedInput) {
+	if !shouldReplaceWebsocketTranscript([]byte(`{"type":"response.create"}`), compactedInput, nil, nil) {
 		t.Fatal("Codex local compaction input must replace the websocket transcript")
 	}
 	for _, request := range []string{
@@ -1728,11 +2119,11 @@ func TestShouldReplaceWebsocketTranscriptCodexLocalCompactionSemantics(t *testin
 		`{"type":"response.create","previous_response_id":""}`,
 		`{"type":"response.create","previous_response_id":null}`,
 	} {
-		if shouldReplaceWebsocketTranscript([]byte(request), compactedInput) {
+		if shouldReplaceWebsocketTranscript([]byte(request), compactedInput, nil, nil) {
 			t.Fatalf("request carrying previous_response_id must not use the local compaction rule: %s", request)
 		}
 	}
-	if shouldReplaceWebsocketTranscript([]byte(`{"type":"response.append"}`), compactedInput) {
+	if shouldReplaceWebsocketTranscript([]byte(`{"type":"response.append"}`), compactedInput, nil, nil) {
 		t.Fatal("response.append must not be treated as a full local compaction reset")
 	}
 
@@ -1740,7 +2131,7 @@ func TestShouldReplaceWebsocketTranscriptCodexLocalCompactionSemantics(t *testin
 		{"type":"message","role":"developer","content":"Please summarize future messages."},
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"Please create a compacted summary of this text."}]}
 	]`)
-	if shouldReplaceWebsocketTranscript([]byte(`{"type":"response.create"}`), ordinaryInput) {
+	if shouldReplaceWebsocketTranscript([]byte(`{"type":"response.create"}`), ordinaryInput, nil, nil) {
 		t.Fatal("ordinary user/developer input must not replace the transcript")
 	}
 }
@@ -1817,14 +2208,14 @@ func TestCodexLocalCompactionSummaryRejectsOrdinaryHistoryItems(t *testing.T) {
 			if inputHasCodexLocalCompactionSummary(input) {
 				t.Fatal("ordinary transcript history must not match the local user-summary shape")
 			}
-			if got := shouldReplaceWebsocketTranscript([]byte(`{"type":"response.create"}`), input); got != test.wantReplace {
+			if got := shouldReplaceWebsocketTranscript([]byte(`{"type":"response.create"}`), input, nil, nil); got != test.wantReplace {
 				t.Fatalf("shouldReplaceWebsocketTranscript() = %t, want %t", got, test.wantReplace)
 			}
 		})
 	}
 }
 
-func TestNormalizeResponsesWebsocketRequestWithPreviousResponseIDMergedWhenIncrementalDisabled(t *testing.T) {
+func TestNormalizeResponsesWebsocketRequestBuildsReplayTranscript(t *testing.T) {
 	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","id":"msg-1"}]}`)
 	lastResponseOutput := []byte(`[
 		{"type":"function_call","id":"fc-1","call_id":"call-1"},
@@ -1832,12 +2223,12 @@ func TestNormalizeResponsesWebsocketRequestWithPreviousResponseIDMergedWhenIncre
 	]`)
 	raw := []byte(`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`)
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, false, false)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, false)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
-	if ojson.GetBytesNoCopy(normalized, "previous_response_id").Exists() {
-		t.Fatalf("previous_response_id must be removed when incremental mode is disabled")
+	if ojson.GetBytes(normalized, "previous_response_id").Exists() {
+		t.Fatalf("replay transcript must be self-contained: %s", normalized)
 	}
 	input := ojson.GetBytesNoCopy(normalized, "input").Array()
 	if len(input) != 4 {
@@ -1849,8 +2240,172 @@ func TestNormalizeResponsesWebsocketRequestWithPreviousResponseIDMergedWhenIncre
 		input[3].Get("id").String() != "tool-out-1" {
 		t.Fatalf("unexpected merged input order")
 	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized request")
+}
+
+func TestNormalizeInitialResponseCreateDropsPreviousResponseIDForTranscriptReplacement(t *testing.T) {
+	raw := []byte(`{"type":"response.create","model":"test-model","previous_response_id":"resp-old","input":[
+		{"type":"message","role":"user","id":"msg-1","content":"compacted question"},
+		{"type":"context_compaction","encrypted_content":"summary"}
+	]}`)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, nil, nil, true)
+	if errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	if ojson.GetBytes(normalized, "previous_response_id").Exists() {
+		t.Fatalf("previous_response_id must be removed for initial transcript replacement: %s", normalized)
+	}
+	if ojson.GetBytes(normalized, "type").Exists() {
+		t.Fatalf("type field = %s, want absent", ojson.GetBytes(normalized, "type").Raw)
+	}
+	if !ojson.GetBytes(normalized, "stream").Bool() {
+		t.Fatalf("normalized request must enable stream: %s", normalized)
+	}
+	input := ojson.GetBytes(normalized, "input").Array()
+	if len(input) != 2 {
+		t.Fatalf("normalized input len = %d, want 2: %s", len(input), normalized)
+	}
+}
+
+func TestNormalizeSubsequentRequestPlainFullCreateSkipsStaleMerge(t *testing.T) {
+	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[
+		{"type":"message","role":"user","id":"msg-1","content":"first question"}
+	]}`)
+	lastResponseOutput := []byte(`[
+		{"type":"message","role":"assistant","id":"out-1","content":"first answer"}
+	]`)
+	raw := []byte(`{"type":"response.create","model":"test-model","input":[
+		{"type":"message","role":"user","id":"msg-1","content":"first question"},
+		{"type":"message","role":"user","id":"msg-2","content":"second question"}
+	]}`)
+
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
+	if errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	if ojson.GetBytes(normalized, "previous_response_id").Exists() {
+		t.Fatalf("full create replacement must not include previous_response_id: %s", normalized)
+	}
+	inputRaw := ojson.GetBytes(normalized, "input").Raw
+	input := ojson.GetBytes(normalized, "input").Array()
+	if len(input) != 2 {
+		t.Fatalf("input len = %d, want 2 full-create replacement items: %s", len(input), normalized)
+	}
+	for _, id := range []string{"msg-1", "msg-2"} {
+		if !strings.Contains(inputRaw, fmt.Sprintf(`"id":"%s"`, id)) {
+			t.Fatalf("normalized full create missing %s: %s", id, normalized)
+		}
+	}
+	if strings.Contains(inputRaw, `"id":"out-1"`) {
+		t.Fatalf("stale last response output was merged into full create replacement: %s", normalized)
+	}
+}
+
+func TestNormalizeSubsequentRequestCompactionTriggerCleansSnapshot(t *testing.T) {
+	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[
+		{"type":"message","role":"user","id":"msg-old","content":"old prompt"}
+	]}`)
+	lastResponseOutput := []byte(`[
+		{"type":"message","role":"assistant","id":"out-old","content":"old answer"}
+	]`)
+	raw := []byte(`{"type":"response.create","input":[
+		{"type":"message","role":"user","id":"msg-1","content":"compacted prompt"},
+		{"type":"compaction_trigger"},
+		{"type":"context_compaction","encrypted_content":"summary"}
+	]}`)
+
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
+	if errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	normalizedInput := ojson.GetBytes(normalized, "input").Array()
+	if len(normalizedInput) != 3 {
+		t.Fatalf("normalized input len = %d, want message + compaction_trigger + context_compaction: %s", len(normalizedInput), normalized)
+	}
+	if normalizedInput[1].Get("type").String() != "compaction_trigger" {
+		t.Fatalf("normalized request must preserve compaction_trigger for executor routing: %s", normalized)
+	}
+	next := responsesWebsocketSnapshotWithoutCompactionTriggers(normalized)
+	if strings.Contains(ojson.GetBytes(next, "input").Raw, "compaction_trigger") {
+		t.Fatalf("next request snapshot must not retain compaction_trigger: %s", next)
+	}
+	nextInput := ojson.GetBytes(next, "input").Array()
+	if len(nextInput) != 2 ||
+		nextInput[0].Get("id").String() != "msg-1" ||
+		nextInput[1].Get("type").String() != "context_compaction" {
+		t.Fatalf("next request snapshot should retain the compacted transcript without its trigger: %s", next)
+	}
+}
+
+func TestNormalizeSubsequentRequestCompactionTriggerOnlyMergesHistory(t *testing.T) {
+	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[
+		{"type":"message","role":"user","id":"msg-old","content":"old prompt"}
+	]}`)
+	lastResponseOutput := []byte(`[
+		{"type":"message","role":"assistant","id":"out-old","content":"old answer"}
+	]`)
+	raw := []byte(`{"type":"response.create","previous_response_id":"resp-old","input":[
+		{"type":"compaction_trigger"}
+	]}`)
+
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
+	if errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	if ojson.GetBytes(normalized, "previous_response_id").Exists() {
+		t.Fatalf("previous_response_id must be removed for trigger-only compact merge: %s", normalized)
+	}
+	normalizedInput := ojson.GetBytes(normalized, "input").Array()
+	if len(normalizedInput) != 3 {
+		t.Fatalf("normalized input len = %d, want history + output + trigger: %s", len(normalizedInput), normalized)
+	}
+	if normalizedInput[0].Get("id").String() != "msg-old" ||
+		normalizedInput[1].Get("id").String() != "out-old" ||
+		normalizedInput[2].Get("type").String() != "compaction_trigger" {
+		t.Fatalf("unexpected normalized input order: %s", normalized)
+	}
+	next := responsesWebsocketSnapshotWithoutCompactionTriggers(normalized)
+	nextInput := ojson.GetBytes(next, "input").Array()
+	if len(nextInput) != 2 {
+		t.Fatalf("next input len = %d, want snapshot without trigger: %s", len(nextInput), next)
+	}
+	if strings.Contains(ojson.GetBytes(next, "input").Raw, "compaction_trigger") {
+		t.Fatalf("next request snapshot must not retain compaction_trigger: %s", next)
+	}
+}
+
+func TestNormalizeSubsequentRequestCompactionTriggerFullFallbackDoesNotMergeStaleHistory(t *testing.T) {
+	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[
+		{"type":"message","role":"user","id":"msg-old","content":"old prompt"}
+	]}`)
+	lastResponseOutput := []byte(`[
+		{"type":"message","role":"assistant","id":"out-old","content":"old answer"}
+	]`)
+	raw := []byte(`{"type":"response.create","input":[
+		{"type":"message","role":"user","id":"msg-old","content":"old prompt"},
+		{"type":"message","role":"assistant","id":"out-old","content":"old answer"},
+		{"type":"compaction_trigger"}
+	]}`)
+
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
+	if errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	normalizedInput := ojson.GetBytes(normalized, "input").Array()
+	if len(normalizedInput) != 3 {
+		t.Fatalf("normalized input len = %d, want fallback transcript + trigger without stale merge: %s", len(normalizedInput), normalized)
+	}
+	if normalizedInput[0].Get("id").String() != "msg-old" ||
+		normalizedInput[1].Get("id").String() != "out-old" ||
+		normalizedInput[2].Get("type").String() != "compaction_trigger" {
+		t.Fatalf("unexpected normalized input order: %s", normalized)
+	}
+	next := responsesWebsocketSnapshotWithoutCompactionTriggers(normalized)
+	nextInput := ojson.GetBytes(next, "input").Array()
+	if len(nextInput) != 2 {
+		t.Fatalf("next input len = %d, want fallback transcript without trigger: %s", len(nextInput), next)
+	}
+	if strings.Contains(ojson.GetBytes(next, "input").Raw, "compaction_trigger") {
+		t.Fatalf("next request snapshot must not retain compaction_trigger: %s", next)
 	}
 }
 
@@ -1860,11 +2415,14 @@ func TestNormalizeResponsesWebsocketRequestAppend(t *testing.T) {
 		{"type":"message","id":"assistant-1"},
 		{"type":"function_call_output","id":"tool-out-1"}
 	]`)
-	raw := []byte(`{"type":"response.append","input":[{"type":"message","id":"msg-2"},{"type":"message","id":"msg-3"}]}`)
+	raw := []byte(`{"type":"response.append","model":"  ","input":[{"type":"message","id":"msg-2"},{"type":"message","id":"msg-3"}]}`)
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	if model := ojson.GetBytesNoCopy(normalized, "model").String(); model != "test-model" {
+		t.Fatalf("replay model = %q, want test-model", model)
 	}
 	input := ojson.GetBytesNoCopy(normalized, "input").Array()
 	if len(input) != 5 {
@@ -1877,20 +2435,24 @@ func TestNormalizeResponsesWebsocketRequestAppend(t *testing.T) {
 		input[4].Get("id").String() != "msg-3" {
 		t.Fatalf("unexpected merged input order")
 	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized append request")
-	}
 }
 
-func TestNormalizeResponsesWebsocketRequestAppendWithoutCreate(t *testing.T) {
-	raw := []byte(`{"type":"response.append","input":[]}`)
-
-	_, _, errMsg := normalizeResponsesWebsocketRequest(raw, nil, nil)
-	if errMsg == nil {
-		t.Fatalf("expected error for append without previous request")
-	}
-	if errMsg.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d", errMsg.StatusCode, http.StatusBadRequest)
+func TestNormalizeResponsesWebsocketRequestRequiresHistoryAndArrayForAppend(t *testing.T) {
+	history := []byte(`{"model":"test-model","input":[]}`)
+	for _, tc := range []struct {
+		previous []byte
+		input    string
+	}{
+		{nil, `[]`},
+		{history, `null`},
+		{history, `{"id":"item"}`},
+		{history, `[{"id":}]`},
+	} {
+		raw := []byte(`{"type":"response.append","input":` + tc.input + `}`)
+		_, errMsg := normalizeResponsesWebsocketRequest(raw, tc.previous, nil, true)
+		if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest {
+			t.Errorf("append %s with history %s: got %v, want HTTP 400", tc.input, tc.previous, errMsg)
+		}
 	}
 }
 
@@ -1918,55 +2480,47 @@ func TestWebsocketJSONPayloadsFromPlainJSONChunk(t *testing.T) {
 	}
 }
 
-func TestResponseCompletedOutputFromPayload(t *testing.T) {
-	payload := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"message","id":"out-1"}]}}`)
-
-	output := responseCompletedOutputFromPayload(payload, nil, nil)
-	items := ojson.GetBytesNoCopy(output, "@this").Array()
-	if len(items) != 1 {
-		t.Fatalf("output len = %d, want 1", len(items))
+func TestResponsesWebsocketOutputCollectsCompleteToolCalls(t *testing.T) {
+	var output responsesWebsocketOutput
+	for _, item := range []string{
+		`{"type":"message","id":"msg-1"}`,
+		`{"type":"function_call","call_id":"call-1","name":"exec"}`,
+		`{"type":"function_call","call_id":123,"name":"exec","arguments":"{}"}`,
+		`{"type":"function_call","call_id":"call-3","name":true,"arguments":"{}"}`,
+		`{"type":"function_call","call_id":"call-4","name":"exec","arguments":123}`,
+		`{"type":"custom_tool_call","call_id":"call-5","name":"exec","input":{}}`,
+		`{"type":"function_call","call_id":"call-6","name":"exec","arguments":""}`,
+		`{"type":"custom_tool_call","call_id":"call-7","name":"exec","input":""}`,
+	} {
+		output.addDone([]byte(`{"type":"response.output_item.done","item":`+item+`}`), nil)
 	}
-	if items[0].Get("id").String() != "out-1" {
-		t.Fatalf("unexpected output id: %s", items[0].Get("id").String())
-	}
+	_, got := output.complete([]byte(`{"type":"response.completed","response":{"output":[]}}`), nil)
+	assertJSONSemanticallyEqual(t, got, `[
+		{"type":"message","id":"msg-1"},
+		{"type":"function_call","call_id":"call-6","name":"exec","arguments":""},
+		{"type":"custom_tool_call","call_id":"call-7","name":"exec","input":""}
+	]`)
 }
 
-func TestResponseCompletedOutputFromPayloadDropsIncompleteCollectedToolCalls(t *testing.T) {
-	payload := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`)
-	collector := map[int64][]byte{
-		0: []byte(`{"type":"message","id":"msg-1"}`),
-		1: []byte(`{"type":"function_call","call_id":"call-1","name":"exec"}`),
-		2: []byte(`{"type":"custom_tool_call","call_id":"call-2","name":"exec","input":"pwd"}`),
-	}
-
-	output := responseCompletedOutputFromPayload(payload, collector, nil)
-	items := ojson.GetBytesNoCopy(output, "@this").Array()
-	if len(items) != 2 {
-		t.Fatalf("output len = %d, want 2: %s", len(items), output)
-	}
-	if items[0].Get("type").String() != "message" || items[0].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected first output item: %s", items[0].Raw)
-	}
-	if items[1].Get("type").String() != "custom_tool_call" || items[1].Get("call_id").String() != "call-2" {
-		t.Fatalf("unexpected second output item: %s", items[1].Raw)
-	}
-}
-
-func TestRestoreResponsesWebsocketCompletionOutputPreservesNonEmptyOutput(t *testing.T) {
-	payload := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"message","id":"out-1"}]}}`)
-	collector := map[int64][]byte{0: []byte(`{"type":"function_call","id":"call-1","call_id":"call-1"}`)}
-
-	restored := restoreResponsesWebsocketCompletionOutput(payload, collector, nil)
-	if string(restored) != string(payload) {
-		t.Fatalf("non-empty completion output was overwritten: %s", restored)
+func TestRestoreResponsesWebsocketCompletionOutputKeepsDistinctToolKinds(t *testing.T) {
+	const function = `{"type":"function_call","call_id":"same","name":"lookup","arguments":"{}"}`
+	const custom = `{"type":"custom_tool_call","call_id":"same","name":"apply_patch","input":"patch"}`
+	payload := []byte(`{"type":"response.completed","response":{"output":[` + function + `,` + custom + `]}}`)
+	for _, collected := range [][]string{{custom}, {function, custom}} {
+		var output responsesWebsocketOutput
+		for _, item := range collected {
+			output.addDone([]byte(`{"type":"response.output_item.done","item":`+item+`}`), nil)
+		}
+		got, _ := output.complete(payload, nil)
+		assertJSONSemanticallyEqual(t, got, string(payload))
 	}
 }
 
 func TestRestoreResponsesWebsocketCompletionOutputReconcilesConflictingToolCall(t *testing.T) {
 	payload := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"message","id":"msg-1"},{"type":"function_call","call_id":"call-1","name":"exec"}]}}`)
-	collector := map[int64][]byte{0: []byte(`{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"exec","input":"pwd","status":"completed"}`)}
-
-	restored := restoreResponsesWebsocketCompletionOutput(payload, collector, nil)
+	var items responsesWebsocketOutput
+	items.addDone([]byte(`{"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"exec","input":"pwd","status":"completed"}}`), nil)
+	restored, completedOutput := items.complete(payload, nil)
 	output := ojson.GetBytesNoCopy(restored, "response.output").Array()
 	if len(output) != 2 {
 		t.Fatalf("restored output len = %d, want 2: %s", len(output), restored)
@@ -1983,16 +2537,7 @@ func TestRestoreResponsesWebsocketCompletionOutputReconcilesConflictingToolCall(
 
 	lastRequest := []byte(`{"model":"gpt-test","stream":true,"input":[{"type":"message","id":"user-1","role":"user","content":"run pwd"}]}`)
 	nextRequest := []byte(`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"custom_tool_call_output","call_id":"call-1","output":"ok"}]}`)
-	completedOutput := []byte(ojson.GetBytesNoCopy(restored, "response.output").Raw)
-	normalized, _, errMsg := normalizeResponsesWebsocketRequestWithIncrementalState(
-		nextRequest,
-		lastRequest,
-		completedOutput,
-		"resp-1",
-		[]string{"call-1"},
-		false,
-		false,
-	)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(nextRequest, lastRequest, completedOutput, false)
 	if errMsg != nil {
 		t.Fatalf("normalize next request: %v", errMsg.Error)
 	}
@@ -2009,65 +2554,15 @@ func TestRestoreResponsesWebsocketCompletionOutputReconcilesConflictingToolCall(
 	if input[3].Get("type").String() != "custom_tool_call_output" || input[3].Get("call_id").String() != "call-1" {
 		t.Fatalf("replayed tool output is invalid: %s", input[3].Raw)
 	}
-
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
-	donePayload := []byte(`{"type":"response.output_item.done","item":{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"exec","input":"pwd","status":"completed"}}`)
-	recordResponsesWebsocketToolCallsFromPayloadWithCache(cache, "session-1", donePayload)
-	recordResponsesWebsocketToolCallsFromPayloadWithCache(cache, "session-1", restored)
-	cached, ok := cache.get("session-1", "call-1")
-	if !ok {
-		t.Fatalf("reconciled custom tool call was not cached")
-	}
-	if ojson.GetBytesNoCopy(cached, "type").String() != "custom_tool_call" || ojson.GetBytesNoCopy(cached, "input").String() != "pwd" {
-		t.Fatalf("cached tool call is invalid: %s", cached)
-	}
 }
 
 func TestRestoreResponsesWebsocketCompletionOutputIgnoresIncompleteCollectedToolCall(t *testing.T) {
 	payload := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"function_call","call_id":"call-1","name":"exec"}]}}`)
-	collector := map[int64][]byte{0: []byte(`{"type":"custom_tool_call","call_id":"call-1","name":"exec"}`)}
-
-	restored := restoreResponsesWebsocketCompletionOutput(payload, collector, nil)
-	if string(restored) != string(payload) {
-		t.Fatalf("incomplete collected tool call overwrote completion output: %s", restored)
-	}
-}
-
-func TestIsCompleteResponsesWebsocketToolCallRequiresStringFields(t *testing.T) {
-	tests := []struct {
-		name string
-		item string
-		want bool
-	}{
-		{name: "numeric call id", item: `{"type":"function_call","call_id":123,"name":"exec","arguments":"{}"}`},
-		{name: "boolean name", item: `{"type":"function_call","call_id":"call-1","name":true,"arguments":"{}"}`},
-		{name: "numeric arguments", item: `{"type":"function_call","call_id":"call-1","name":"exec","arguments":123}`},
-		{name: "object custom input", item: `{"type":"custom_tool_call","call_id":"call-1","name":"exec","input":{}}`},
-		{name: "valid function call", item: `{"type":"function_call","call_id":"call-1","name":"exec","arguments":""}`, want: true},
-		{name: "valid custom tool call", item: `{"type":"custom_tool_call","call_id":"call-1","name":"exec","input":""}`, want: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := isCompleteResponsesWebsocketToolCall(ojson.Parse(tt.item)); got != tt.want {
-				t.Fatalf("isCompleteResponsesWebsocketToolCall() = %t, want %t", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestAppendWebsocketEvent(t *testing.T) {
-	var builder strings.Builder
-
-	appendWebsocketEvent(&builder, "request", []byte("  {\"type\":\"response.create\"}\n"))
-	appendWebsocketEvent(&builder, "response", []byte("{\"type\":\"response.created\"}"))
-
-	got := builder.String()
-	if !strings.Contains(got, "websocket.request\n{\"type\":\"response.create\"}\n") {
-		t.Fatalf("request event not found in body: %s", got)
-	}
-	if !strings.Contains(got, "websocket.response\n{\"type\":\"response.created\"}\n") {
-		t.Fatalf("response event not found in body: %s", got)
+	var items responsesWebsocketOutput
+	items.addDone([]byte(`{"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","call_id":"call-1","name":"exec"}}`), nil)
+	restored, _ := items.complete(payload, nil)
+	if !bytes.Equal(restored, payload) {
+		t.Fatalf("incomplete tool changed completion output: %s", restored)
 	}
 }
 
@@ -2086,6 +2581,39 @@ func TestAppendWebsocketTimelineEvent(t *testing.T) {
 	}
 	if !strings.Contains(got, "{\"type\":\"response.create\"}") {
 		t.Fatalf("timeline payload not found: %s", got)
+	}
+}
+
+func TestLogResponsesWebsocketDownstreamErrorOmitsPayload(t *testing.T) {
+	previousLevel := log.GetLevel()
+	log.SetLevel(log.InfoLevel)
+	hook := logtest.NewLocal(log.StandardLogger())
+	t.Cleanup(func() {
+		hook.Reset()
+		log.SetLevel(previousLevel)
+	})
+
+	const sentinel = "client-prompt-cache-key"
+	logResponsesWebsocketDownstreamError("session-1", []byte(`{"type":"error","status":500,"error":{"message":"`+sentinel+`"}}`))
+
+	entries := hook.AllEntries()
+	if len(entries) != 1 {
+		t.Fatalf("log entry count = %d, want 1", len(entries))
+	}
+	entry := entries[0]
+	if strings.Contains(entry.Message, sentinel) {
+		t.Fatalf("log message leaked error payload: %q", entry.Message)
+	}
+	for key, value := range entry.Data {
+		if strings.Contains(fmt.Sprint(value), sentinel) {
+			t.Fatalf("log field %q leaked error payload: %v", key, value)
+		}
+	}
+	if got := entry.Data["event"]; got != wsEventTypeError {
+		t.Fatalf("event field = %v, want %s", got, wsEventTypeError)
+	}
+	if got := entry.Data["status"]; got != http.StatusInternalServerError {
+		t.Fatalf("status field = %v, want %d", got, http.StatusInternalServerError)
 	}
 }
 
@@ -2141,50 +2669,54 @@ func TestWebsocketTimelineLogFallsBackToMemoryWithoutSource(t *testing.T) {
 	}
 }
 
-func TestRepairResponsesWebsocketToolCallsInsertsCachedOutput(t *testing.T) {
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
+func TestResponsesWebsocketFallbackToolPairs(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		call   string
+		output string
+	}{
+		{"function", `{"type":"function_call","call_id":"call-1","name":"lookup","arguments":"{}"}`, `{"type":"function_call_output","call_id":"call-1","output":"ok"}`},
+		{"custom", `{"type":"custom_tool_call","call_id":"call-1","name":"apply_patch","input":"patch"}`, `{"type":"custom_tool_call_output","call_id":"call-1","output":"ok"}`},
+		{"local shell", `{"type":"local_shell_call","call_id":"call-1","status":"completed","action":{"type":"exec","command":["pwd"]}}`, `{"type":"function_call_output","call_id":"call-1","output":"/tmp"}`},
+		{"client search", `{"type":"tool_search_call","execution":"client","call_id":"call-1","arguments":{"query":"shell"}}`, `{"type":"tool_search_output","execution":"client","call_id":"call-1","status":"completed","tools":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cache responsesWebsocketToolCache
+			const tail = `{"type":"message","id":"msg-1"}`
+			request := func(items ...string) []byte {
+				return []byte(`{"input":[` + strings.Join(items, ",") + `]}`)
+			}
+			pair := request(tc.call, tc.output, tail)
+			for _, item := range []string{tc.call, tc.output} {
+				got, _ := cache.prepareFallbackTurn(request(item, tail), false)
+				assertJSONSemanticallyEqual(t, got, string(request(tail)))
+			}
+			warmed, turn := cache.prepareFallbackTurn(pair, false)
+			if !bytes.Equal(warmed, pair) {
+				t.Fatalf("complete transcript changed: %s", warmed)
+			}
+			turn.commit()
+			for _, item := range []string{tc.call, tc.output} {
+				got, _ := cache.prepareFallbackTurn(request(item, tail), false)
+				assertJSONSemanticallyEqual(t, got, string(pair))
+			}
 
-	cacheWarm := []byte(`{"previous_response_id":"resp-1","input":[{"type":"function_call_output","call_id":"call-1","output":"ok"}]}`)
-	warmed := repairResponsesWebsocketToolCallsWithCache(cache, sessionKey, cacheWarm)
-	if ojson.GetBytesNoCopy(warmed, "input.0.call_id").String() != "call-1" {
-		t.Fatalf("expected warmup output to remain")
-	}
-
-	raw := []byte(`{"input":[{"type":"function_call","call_id":"call-1","name":"tool"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCache(cache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 3 {
-		t.Fatalf("repaired input len = %d, want 3", len(input))
-	}
-	if input[0].Get("type").String() != "function_call" || input[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("unexpected first item: %s", input[0].Raw)
-	}
-	if input[1].Get("type").String() != "function_call_output" || input[1].Get("call_id").String() != "call-1" {
-		t.Fatalf("missing inserted output: %s", input[1].Raw)
-	}
-	if input[2].Get("type").String() != "message" || input[2].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected trailing item: %s", input[2].Raw)
+			var fromResponse responsesWebsocketToolCache
+			turn = fromResponse.beginTurn(false)
+			var output responsesWebsocketOutput
+			output.addDone([]byte(`{"type":"response.output_item.done","item":`+tc.call+`}`), turn)
+			turn.commit()
+			got, _ := fromResponse.prepareFallbackTurn(request(tc.output, tail), false)
+			assertJSONSemanticallyEqual(t, got, string(pair))
+		})
 	}
 }
 
 func TestRepairResponsesWebsocketToolCallsDeduplicatesInputItemsByID(t *testing.T) {
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
 	raw := []byte(`{"input":[{"type":"message","id":"msg-1","content":"old"},{"type":"message","id":"msg-1","content":"new"}]}`)
-
-	for _, sessionKey := range []string{"dedupe-session", ""} {
-		t.Run(fmt.Sprintf("session_key_%q", sessionKey), func(t *testing.T) {
-			repaired := repairResponsesWebsocketToolCallsWithCache(cache, sessionKey, raw)
-
-			items := ojson.GetBytesNoCopy(repaired, "input").Array()
-			if len(items) != 1 {
-				t.Fatalf("repaired input len = %d, want 1: %s", len(items), repaired)
-			}
-			if got := items[0].Get("content").String(); got != "new" {
-				t.Fatalf("repaired input content = %q, want new: %s", got, repaired)
-			}
-		})
+	for _, cache := range []*responsesWebsocketToolCache{nil, {}} {
+		repaired, _ := cache.prepareFallbackTurn(raw, false)
+		assertJSONSemanticallyEqual(t, repaired, `{"input":[{"type":"message","id":"msg-1","content":"new"}]}`)
 	}
 }
 
@@ -2206,7 +2738,8 @@ func TestResponsesWebsocketToolCacheTurnDoesNotRetainRequestBackingStorage(t *te
 	}
 	copy(payload[len(prefix)+paddingSize:], suffix)
 
-	repaired, turn := prepareResponsesWebsocketFallbackTurn("backing-storage-session", payload)
+	var cache responsesWebsocketToolCache
+	repaired, turn := cache.prepareFallbackTurn(payload, false)
 	payload = nil
 	repaired = nil
 	runtime.GC()
@@ -2223,438 +2756,317 @@ func TestResponsesWebsocketToolCacheTurnDoesNotRetainRequestBackingStorage(t *te
 }
 
 func TestResponsesWebsocketToolCacheTurnCommitsOnlyOnSuccess(t *testing.T) {
-	const sessionKey = "tool-cache-turn-commit-session"
-	defer defaultWebsocketToolOutputCache.deleteSession(sessionKey)
-	defer defaultWebsocketToolCallCache.deleteSession(sessionKey)
-
-	_, turn := prepareResponsesWebsocketFallbackTurn(sessionKey, []byte(`{"input":[{"type":"function_call_output","id":"fco-1","call_id":"call-1","output":"cached result"}]}`))
-	beforeCommit := repairResponsesWebsocketToolCallsWithoutRecording(sessionKey, []byte(`{"input":[{"type":"function_call","id":"fc-next","call_id":"call-1","name":"lookup","arguments":"{}"}]}`))
+	var cache responsesWebsocketToolCache
+	_, turn := cache.prepareFallbackTurn([]byte(`{"input":[{"type":"function_call_output","id":"fco-1","call_id":"call-1","output":"cached result"}]}`), false)
+	beforeCommit, _ := cache.prepareFallbackTurn([]byte(`{"input":[{"type":"function_call","id":"fc-next","call_id":"call-1","name":"lookup","arguments":"{}"}]}`), false)
 	if ojson.GetBytesNoCopy(beforeCommit, "input.#").Int() != 0 {
 		t.Fatalf("uncommitted turn populated global cache: %s", beforeCommit)
 	}
 
 	turn.commit()
-	afterCommit := repairResponsesWebsocketToolCallsWithoutRecording(sessionKey, []byte(`{"input":[{"type":"function_call","id":"fc-next","call_id":"call-1","name":"lookup","arguments":"{}"}]}`))
+	afterCommit, _ := cache.prepareFallbackTurn([]byte(`{"input":[{"type":"function_call","id":"fc-next","call_id":"call-1","name":"lookup","arguments":"{}"}]}`), false)
 	input := ojson.GetBytesNoCopy(afterCommit, "input").Array()
 	if len(input) != 2 || input[1].Get("output").String() != "cached result" {
 		t.Fatalf("committed turn was not available to tool repair: %s", afterCommit)
 	}
 }
 
-func TestResponsesWebsocketToolCacheRetainPreventsOverlappingReleaseDeletion(t *testing.T) {
-	const sessionKey = "tool-cache-overlapping-retain-session"
-	retainResponsesWebsocketToolCaches(sessionKey)
-	retainResponsesWebsocketToolCaches(sessionKey)
-	_, turn := prepareResponsesWebsocketFallbackTurn(sessionKey, []byte(`{"input":[{"type":"function_call_output","id":"fco-1","call_id":"call-1","output":"kept"}]}`))
+func TestResponsesWebsocketNativeContinuationCommitsOnlyCompletedCalls(t *testing.T) {
+	executor := &websocketProviderCaptureExecutor{provider: "codex"}
+	executor.responses = [][]byte{
+		[]byte(`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`),
+		[]byte(`{"type":"response.output_item.done","item":{"type":"function_call","call_id":"saved","name":"lookup","arguments":"{}"}}
+{"type":"response.completed","response":{"id":"resp-2","output":[{"type":"function_call","call_id":"snapshot","name":"lookup","arguments":"{}"}]}}`),
+		[]byte(`{"type":"response.output_item.done","item":{"type":"function_call","call_id":"partial","name":"lookup","arguments":"{}"}}
+{"type":"response.incomplete","response":{"id":"resp-3","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`),
+	}
+	conn := newResponsesWebsocketReplayTestConn(t, executor)
+	for _, turn := range []struct {
+		request string
+		events  []string
+	}{
+		{`{"type":"response.create","model":"test-model","input":[{"type":"message","role":"user","content":"lookup"}]}`, []string{"response.completed"}},
+		{`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"message","role":"user","content":"continue"}]}`, []string{"response.output_item.done", "response.completed"}},
+		{`{"type":"response.create","previous_response_id":"resp-2","input":[{"type":"function_call_output","call_id":"saved","output":"ok"}]}`, []string{"response.output_item.done", "response.incomplete"}},
+	} {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(turn.request)); err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range turn.events {
+			_, payload, err := readResponsesWebsocketTestMessage(t, conn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ojson.GetBytesNoCopy(payload, "type").String(); got != event {
+				t.Fatalf("event = %s, want %s", payload, event)
+			}
+		}
+	}
+	executor.mu.Lock()
+	payloads := slices.Clone(executor.payloads)
+	executor.mu.Unlock()
+	if len(payloads) != 3 {
+		t.Fatalf("upstream requests = %d, want 3", len(payloads))
+	}
+	for i, want := range []string{"resp-1", "resp-2"} {
+		if got := ojson.GetBytesNoCopy(payloads[i+1], "previous_response_id").String(); got != want {
+			t.Fatalf("native continuation previous_response_id = %q, want %q", got, want)
+		}
+	}
+	cache := retainResponsesWebsocketToolCache("", t.Name())
+	defer cache.release()
+	repaired, _ := cache.prepareFallbackTurn([]byte(`{"input":[{"type":"function_call_output","call_id":"saved","output":"ok"},{"type":"function_call_output","call_id":"partial","output":"discard"},{"type":"function_call_output","call_id":"snapshot","output":"discard"}]}`), false)
+	if input := ojson.GetBytesNoCopy(repaired, "input").Array(); len(input) != 2 || input[0].Get("call_id").String() != "saved" || input[1].Get("output").String() != "ok" {
+		t.Fatalf("expected only the committed tool pair, got %s", repaired)
+	}
+}
+
+func TestResponsesWebsocketContinuationInheritsCommittedModel(t *testing.T) {
+	executor := &websocketProviderCaptureExecutor{provider: "codex"}
+	executor.responses = [][]byte{
+		[]byte(`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`),
+		[]byte(`{"type":"response.incomplete","response":{"id":"resp-2","incomplete_details":{"reason":"max_output_tokens"}}}`),
+	}
+	conn := newResponsesWebsocketReplayTestConn(t, executor)
+	sendResponsesWebsocketTestRequest(t, conn, `{"type":"response.create","model":"test-model","input":[]}`)
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"test-model(high)","input":[{"type":"message","role":"user","content":"new turn"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := readResponsesWebsocketTestMessage(t, conn)
+	if err != nil || ojson.GetBytesNoCopy(payload, "type").String() != wsEventTypeIncomplete {
+		t.Fatalf("second turn = %s, err = %v", payload, err)
+	}
+	sendResponsesWebsocketTestRequest(t, conn, `{"type":"response.create","previous_response_id":"resp-1","input":[]}`)
+
+	executor.mu.Lock()
+	defer executor.mu.Unlock()
+	if len(executor.payloads) != 3 {
+		t.Fatalf("upstream requests = %d, want 3", len(executor.payloads))
+	}
+	for index, model := range []string{"test-model", "test-model(high)", "test-model"} {
+		if got := ojson.GetBytesNoCopy(executor.payloads[index], "model").String(); got != model {
+			t.Fatalf("turn %d model = %q, want %q", index+1, got, model)
+		}
+	}
+}
+
+func TestResponsesWebsocketToolCacheLifetime(t *testing.T) {
+	connect := func(caller, thread string) *responsesWebsocketToolCache {
+		headers := http.Header{"Session-Id": {t.Name()}, "Thread-Id": {thread}}
+		return retainResponsesWebsocketToolCache(caller, responsesWebsocketToolThreadID(headers))
+	}
+	first := connect("caller-a", "thread-a")
+	second := connect("caller-a", "thread-a")
+	turn := first.beginTurn(false)
+	var response responsesWebsocketOutput
+	response.complete([]byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call-1","name":"lookup","arguments":"{}"}]}}`), turn)
+	turn.commit()
+	first.release()
+
+	output := []byte(`{"input":[{"type":"function_call_output","call_id":"call-1","output":"result"}]}`)
+	checkIsolated := func(caller, thread string) {
+		t.Helper()
+		cache := connect(caller, thread)
+		defer cache.release()
+		repaired, _ := cache.prepareFallbackTurn(output, false)
+		if got := ojson.GetBytesNoCopy(repaired, "input.#").Int(); got != 0 {
+			t.Errorf("%s/%s inherited a previous call: %s", caller, thread, repaired)
+		}
+	}
+	checkIsolated("caller-b", "thread-a")
+	checkIsolated("caller-a", "thread-b")
+
+	repaired, _ := second.prepareFallbackTurn(output, false)
+	second.release()
+	if got := ojson.GetBytesNoCopy(repaired, "input.0.name").String(); got != "lookup" {
+		t.Fatalf("overlapping connection lost committed call: %s", repaired)
+	}
+	checkIsolated("caller-a", "thread-a")
+}
+
+func TestResponsesWebsocketToolCacheRecordsFinalCalls(t *testing.T) {
+	var cache responsesWebsocketToolCache
+	turn := cache.beginTurn(false)
+	var output responsesWebsocketOutput
+	output.addDone([]byte(`{"type":"response.output_item.done","item":{"type":"function_call","call_id":"missing-args","name":"lookup"}}`), turn)
+	output.addDone([]byte(`{"type":"response.output_item.done","item":{"type":"custom_tool_call","call_id":"same","name":"apply_patch","input":"patch"}}`), turn)
+	output.complete([]byte(`{"type":"response.done","response":{"output":[{"type":"function_call","call_id":"same","name":"lookup","arguments":"{}"}]}}`), turn)
 	turn.commit()
 
-	releaseResponsesWebsocketToolCaches(sessionKey)
-	if _, ok := defaultWebsocketToolOutputCache.get(sessionKey, "call-1"); !ok {
-		t.Fatal("first overlapping release deleted active session cache")
-	}
-	releaseResponsesWebsocketToolCaches(sessionKey)
-	if _, ok := defaultWebsocketToolOutputCache.get(sessionKey, "call-1"); ok {
-		t.Fatal("final release did not delete session cache")
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsDropsOrphanFunctionCall(t *testing.T) {
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	raw := []byte(`{"input":[{"type":"function_call","call_id":"call-1","name":"tool"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCache(cache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 1 {
-		t.Fatalf("repaired input len = %d, want 1", len(input))
-	}
-	if input[0].Get("type").String() != "message" || input[0].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected remaining item: %s", input[0].Raw)
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsInsertsCachedCallForOrphanOutput(t *testing.T) {
-	outputCache := newWebsocketToolOutputCache(time.Minute, 10)
-	callCache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	callCache.record(sessionKey, "call-1", []byte(`{"type":"function_call","call_id":"call-1","name":"tool"}`))
-
-	raw := []byte(`{"input":[{"type":"function_call_output","call_id":"call-1","output":"ok"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 3 {
-		t.Fatalf("repaired input len = %d, want 3", len(input))
-	}
-	if input[0].Get("type").String() != "function_call" || input[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("missing inserted call: %s", input[0].Raw)
-	}
-	if input[1].Get("type").String() != "function_call_output" || input[1].Get("call_id").String() != "call-1" {
-		t.Fatalf("unexpected output item: %s", input[1].Raw)
-	}
-	if input[2].Get("type").String() != "message" || input[2].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected trailing item: %s", input[2].Raw)
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsKeepsPreviousResponseOutputIncremental(t *testing.T) {
-	outputCache := newWebsocketToolOutputCache(time.Minute, 10)
-	callCache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	callCache.record(sessionKey, "call-1", []byte(`{"type":"function_call","id":"fc-1","call_id":"call-1","name":"tool"}`))
-
-	raw := []byte(`{"previous_response_id":"resp-latest","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1","output":"ok"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, raw)
-
-	if got := ojson.GetBytesNoCopy(repaired, "previous_response_id").String(); got != "resp-latest" {
-		t.Fatalf("previous_response_id = %q, want resp-latest", got)
-	}
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 2 {
-		t.Fatalf("repaired input len = %d, want 2: %s", len(input), repaired)
-	}
-	if input[0].Get("type").String() != "function_call_output" || input[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("unexpected output item: %s", input[0].Raw)
-	}
-	if input[1].Get("type").String() != "message" || input[1].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected trailing item: %s", input[1].Raw)
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsKeepsPreviousResponseCallIncremental(t *testing.T) {
-	outputCache := newWebsocketToolOutputCache(time.Minute, 10)
-	callCache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	outputCache.record(sessionKey, "call-1", []byte(`{"type":"function_call_output","call_id":"call-1","id":"tool-out-1","output":"ok"}`))
-
-	raw := []byte(`{"previous_response_id":"resp-latest","input":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"tool"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, raw)
-
-	if got := ojson.GetBytesNoCopy(repaired, "previous_response_id").String(); got != "resp-latest" {
-		t.Fatalf("previous_response_id = %q, want resp-latest", got)
-	}
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 2 {
-		t.Fatalf("repaired input len = %d, want 2: %s", len(input), repaired)
-	}
-	if input[0].Get("type").String() != "function_call" || input[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("unexpected call item: %s", input[0].Raw)
-	}
-	if input[1].Get("type").String() != "message" || input[1].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected trailing item: %s", input[1].Raw)
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsDropsOrphanOutputWhenCallMissing(t *testing.T) {
-	outputCache := newWebsocketToolOutputCache(time.Minute, 10)
-	callCache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	raw := []byte(`{"input":[{"type":"function_call_output","call_id":"call-1","output":"ok"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 1 {
-		t.Fatalf("repaired input len = %d, want 1", len(input))
-	}
-	if input[0].Get("type").String() != "message" || input[0].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected remaining item: %s", input[0].Raw)
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsInsertsCachedCustomToolOutput(t *testing.T) {
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	cacheWarm := []byte(`{"previous_response_id":"resp-1","input":[{"type":"custom_tool_call_output","call_id":"call-1","output":"ok"}]}`)
-	warmed := repairResponsesWebsocketToolCallsWithCache(cache, sessionKey, cacheWarm)
-	if ojson.GetBytesNoCopy(warmed, "input.0.call_id").String() != "call-1" {
-		t.Fatalf("expected warmup output to remain")
-	}
-
-	raw := []byte(`{"input":[{"type":"custom_tool_call","call_id":"call-1","name":"apply_patch"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCache(cache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 3 {
-		t.Fatalf("repaired input len = %d, want 3", len(input))
-	}
-	if input[0].Get("type").String() != "custom_tool_call" || input[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("unexpected first item: %s", input[0].Raw)
-	}
-	if input[1].Get("type").String() != "custom_tool_call_output" || input[1].Get("call_id").String() != "call-1" {
-		t.Fatalf("missing inserted output: %s", input[1].Raw)
-	}
-	if input[2].Get("type").String() != "message" || input[2].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected trailing item: %s", input[2].Raw)
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsDropsOrphanCustomToolCall(t *testing.T) {
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	raw := []byte(`{"input":[{"type":"custom_tool_call","call_id":"call-1","name":"apply_patch"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCache(cache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 1 {
-		t.Fatalf("repaired input len = %d, want 1", len(input))
-	}
-	if input[0].Get("type").String() != "message" || input[0].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected remaining item: %s", input[0].Raw)
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsInsertsCachedCustomToolCallForOrphanOutput(t *testing.T) {
-	outputCache := newWebsocketToolOutputCache(time.Minute, 10)
-	callCache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	callCache.record(sessionKey, "call-1", []byte(`{"type":"custom_tool_call","call_id":"call-1","name":"apply_patch"}`))
-
-	raw := []byte(`{"input":[{"type":"custom_tool_call_output","call_id":"call-1","output":"ok"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 3 {
-		t.Fatalf("repaired input len = %d, want 3", len(input))
-	}
-	if input[0].Get("type").String() != "custom_tool_call" || input[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("missing inserted call: %s", input[0].Raw)
-	}
-	if input[1].Get("type").String() != "custom_tool_call_output" || input[1].Get("call_id").String() != "call-1" {
-		t.Fatalf("unexpected output item: %s", input[1].Raw)
-	}
-	if input[2].Get("type").String() != "message" || input[2].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected trailing item: %s", input[2].Raw)
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsKeepsPreviousResponseCustomToolOutputIncremental(t *testing.T) {
-	outputCache := newWebsocketToolOutputCache(time.Minute, 10)
-	callCache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	callCache.record(sessionKey, "call-1", []byte(`{"type":"custom_tool_call","call_id":"call-1","name":"apply_patch"}`))
-
-	raw := []byte(`{"previous_response_id":"resp-latest","input":[{"type":"custom_tool_call_output","call_id":"call-1","output":"ok"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, raw)
-
-	if got := ojson.GetBytesNoCopy(repaired, "previous_response_id").String(); got != "resp-latest" {
-		t.Fatalf("previous_response_id = %q, want resp-latest", got)
-	}
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 2 {
-		t.Fatalf("repaired input len = %d, want 2: %s", len(input), repaired)
-	}
-	if input[0].Get("type").String() != "custom_tool_call_output" || input[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("unexpected output item: %s", input[0].Raw)
-	}
-	if input[1].Get("type").String() != "message" || input[1].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected trailing item: %s", input[1].Raw)
-	}
-}
-
-func TestRepairResponsesWebsocketToolCallsDropsOrphanCustomToolOutputWhenCallMissing(t *testing.T) {
-	outputCache := newWebsocketToolOutputCache(time.Minute, 10)
-	callCache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	raw := []byte(`{"input":[{"type":"custom_tool_call_output","call_id":"call-1","output":"ok"},{"type":"message","id":"msg-1"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 1 {
-		t.Fatalf("repaired input len = %d, want 1", len(input))
-	}
-	if input[0].Get("type").String() != "message" || input[0].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected remaining item: %s", input[0].Raw)
-	}
-}
-
-func TestRecordResponsesWebsocketToolCallsIgnoresIncompleteCall(t *testing.T) {
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
-	pending := make(map[string]struct{})
-	payload := []byte(`{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call-1","name":"exec"}}`)
-
-	recordResponsesWebsocketToolCallsFromPayloadWithCache(cache, "session-1", payload)
-	recordPendingToolCallIDsFromPayload(pending, payload)
-
-	if cached, ok := cache.get("session-1", "call-1"); ok {
-		t.Fatalf("incomplete tool call was cached: %s", cached)
-	}
-	if len(pending) != 0 {
-		t.Fatalf("incomplete tool call was recorded as pending: %v", pending)
-	}
-}
-
-func TestRecordResponsesWebsocketToolCallsFromPayloadWithCache(t *testing.T) {
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	payload := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"tool","arguments":"{}"}]}}`)
-	recordResponsesWebsocketToolCallsFromPayloadWithCache(cache, sessionKey, payload)
-
-	cached, ok := cache.get(sessionKey, "call-1")
-	if !ok {
-		t.Fatalf("expected cached tool call")
-	}
-	if ojson.GetBytesNoCopy(cached, "type").String() != "function_call" || ojson.GetBytesNoCopy(cached, "call_id").String() != "call-1" {
-		t.Fatalf("unexpected cached tool call: %s", cached)
-	}
-}
-
-func TestRecordResponsesWebsocketCustomToolCallsFromCompletedPayloadWithCache(t *testing.T) {
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	payload := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"apply_patch","input":"*** Begin Patch"}]}}`)
-	recordResponsesWebsocketToolCallsFromPayloadWithCache(cache, sessionKey, payload)
-
-	cached, ok := cache.get(sessionKey, "call-1")
-	if !ok {
-		t.Fatalf("expected cached custom tool call")
-	}
-	if ojson.GetBytesNoCopy(cached, "type").String() != "custom_tool_call" || ojson.GetBytesNoCopy(cached, "call_id").String() != "call-1" {
-		t.Fatalf("unexpected cached custom tool call: %s", cached)
-	}
-}
-
-func TestRecordResponsesWebsocketCustomToolCallsFromOutputItemDoneWithCache(t *testing.T) {
-	cache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-1"
-
-	payload := []byte(`{"type":"response.output_item.done","item":{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"apply_patch","input":"*** Begin Patch"}}`)
-	recordResponsesWebsocketToolCallsFromPayloadWithCache(cache, sessionKey, payload)
-
-	cached, ok := cache.get(sessionKey, "call-1")
-	if !ok {
-		t.Fatalf("expected cached custom tool call")
-	}
-	if ojson.GetBytesNoCopy(cached, "type").String() != "custom_tool_call" || ojson.GetBytesNoCopy(cached, "call_id").String() != "call-1" {
-		t.Fatalf("unexpected cached custom tool call: %s", cached)
-	}
+	repaired, _ := cache.prepareFallbackTurn([]byte(`{"input":[
+		{"type":"function_call_output","call_id":"missing-args","output":"skip"},
+		{"type":"tool_search_output","execution":"server","call_id":"same","status":"completed","tools":[]},
+		{"type":"custom_tool_call_output","call_id":"same","output":"ok"},
+		{"type":"function_call_output","call_id":"same","output":"ok"}
+	]}`), false)
+	assertJSONSemanticallyEqual(t, repaired, `{"input":[
+		{"type":"tool_search_output","execution":"server","call_id":"same","status":"completed","tools":[]},
+		{"type":"custom_tool_call","call_id":"same","name":"apply_patch","input":"patch"},
+		{"type":"custom_tool_call_output","call_id":"same","output":"ok"},
+		{"type":"function_call","call_id":"same","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"same","output":"ok"}
+	]}`)
 }
 
 func TestForwardResponsesWebsocketRestoresAndForwardsCompletedOutput(t *testing.T) {
-	for _, preserve := range []bool{false, true} {
-		t.Run(fmt.Sprintf("preserve=%t", preserve), func(t *testing.T) {
-			testForwardResponsesWebsocketCompletedOutput(t, preserve)
-		})
+	gin.SetMode(gin.TestMode)
+	const reasoning = `{"type":"reasoning","id":"rs-1","summary":[],"encrypted_content":"encrypted-reasoning"}`
+	const call = `{"type":"function_call","id":"fc-1","call_id":"call-1","name":"lookup","arguments":"{\"q\":\"weather\"}","status":"completed"}`
+	const message = `{"type":"message","id":"msg-1","role":"assistant","content":[{"type":"output_text","text":"ok"}]}`
+	done := []string{reasoning, call, message}
+
+	for _, tc := range []struct{ name, output string }{
+		{"empty", `[]`},
+		{"missing arguments", "[" + reasoning + `,{"type":"function_call","id":"fc-1","call_id":"call-1"},` + message + "]"},
+	} {
+		for _, preserve := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/preserve=%t", tc.name, preserve), func(t *testing.T) {
+				testForwardResponsesWebsocketCompletedOutput(t, done, tc.output, preserve)
+			})
+		}
 	}
 }
 
-func testForwardResponsesWebsocketCompletedOutput(t *testing.T, preserve bool) {
+func testForwardResponsesWebsocketCompletedOutput(t *testing.T, done []string, output string, preserve bool) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
-
-	serverErrCh := make(chan error, 1)
+	completion := `{"type":"response.completed","response":{"id":"resp-1","output":` + output + `}}`
+	handler := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	var replay []byte
+	serverErr := make(chan error, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
 		if err != nil {
-			serverErrCh <- err
+			serverErr <- err
 			return
 		}
-		defer func() {
-			errClose := conn.Close()
-			if errClose != nil {
-				serverErrCh <- errClose
-			}
-		}()
+		defer func() { _ = conn.Close() }()
+		ctx, _ := gin.CreateTestContext(w)
+		ctx.Request = r
+		data := make(chan []byte, len(done)+1)
+		for index, item := range done {
+			data <- []byte(fmt.Sprintf(`data: {"type":"response.output_item.done","output_index":%d,"item":%s}`+"\n\n", index, item))
+		}
+		data <- []byte("data: " + completion + "\n\n")
+		close(data)
+
+		timeline := newInMemoryWebsocketTimelineLog()
+		result, errMsg, _, err := handler.forwardResponsesWebsocket(
+			ctx, newResponsesWebsocketWriter(conn), func(...interface{}) {}, data, nil, nil, timeline, "session-1",
+			responsesWebsocketForwardOptions{preserveCompletionOutput: func() bool { return preserve }},
+		)
+		replay = result
+		switch {
+		case err != nil:
+			serverErr <- err
+		case errMsg != nil:
+			serverErr <- fmt.Errorf("forward completion: %v", errMsg.Error)
+		case !strings.Contains(timeline.String(), "Event: websocket.response"):
+			serverErr <- errors.New("missing downstream response in timeline")
+		default:
+			serverErr <- nil
+		}
+	}))
+	defer server.Close()
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	for _, item := range done {
+		_, event, errRead := readResponsesWebsocketTestMessage(t, conn)
+		if errRead != nil || ojson.GetBytes(event, "type").String() != "response.output_item.done" {
+			t.Fatalf("output event = %s, %v", event, errRead)
+		}
+		assertJSONSemanticallyEqual(t, []byte(ojson.GetBytes(event, "item").Raw), item)
+	}
+	_, frame, errRead := readResponsesWebsocketTestMessage(t, conn)
+	if errRead != nil {
+		t.Fatal(errRead)
+	}
+	wantOutput := "[" + strings.Join(done, ",") + "]"
+	if preserve {
+		if string(frame) != completion {
+			t.Fatalf("native completion changed: %s", frame)
+		}
+	} else {
+		assertJSONSemanticallyEqual(t, frame, `{"type":"response.completed","response":{"id":"resp-1","output":`+wantOutput+`}}`)
+	}
+	if errServer := receiveResponsesWebsocketTestError(t, serverErr); errServer != nil {
+		t.Fatal(errServer)
+	}
+	assertJSONSemanticallyEqual(t, replay, wantOutput)
+}
+
+func TestForwardResponsesWebsocketReturnsAfterCompletionWithoutStreamClose(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	data := make(chan []byte, 1)
+	errCh := make(chan *interfaces.ErrorMessage)
+	data <- []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`)
+	var closeStreamsOnce sync.Once
+	closeStreams := func() {
+		closeStreamsOnce.Do(func() {
+			close(data)
+			close(errCh)
+		})
+	}
+
+	cancelCalled := make(chan struct{}, 1)
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, errUpgrade := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			serverErrCh <- errUpgrade
+			return
+		}
+		defer func() { _ = conn.Close() }()
 
 		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ctx.Request = r
-
-		data := make(chan []byte, 2)
-		errCh := make(chan *interfaces.ErrorMessage)
-		data <- []byte(`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"call-1","call_id":"call-1","name":"lookup","arguments":"{}"}}`)
-		data <- []byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\n")
-		close(data)
-		close(errCh)
-
-		timelineLog := newInMemoryWebsocketTimelineLog()
-		completedOutput, completedResponseID, pendingToolCallIDs, errMsg, err := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+		_, errMsg, _, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 			ctx,
 			newResponsesWebsocketWriter(conn),
-			func(...interface{}) {},
+			func(...interface{}) { cancelCalled <- struct{}{} },
 			data,
 			errCh,
-			timelineLog,
+			nil,
+			newInMemoryWebsocketTimelineLog(),
 			"session-1",
-			responsesWebsocketForwardOptions{preserveCompletionOutput: func() bool { return preserve }},
 		)
-		if err != nil {
-			serverErrCh <- err
+		if errForward != nil {
+			serverErrCh <- errForward
 			return
 		}
 		if errMsg != nil {
 			serverErrCh <- fmt.Errorf("unexpected websocket error message: %v", errMsg.Error)
 			return
 		}
-		if ojson.GetBytesNoCopy(completedOutput, "0.id").String() != "call-1" {
-			serverErrCh <- errors.New("completed output not restored")
-			return
-		}
-		if completedResponseID != "resp-1" {
-			serverErrCh <- fmt.Errorf("completed response id = %q, want resp-1", completedResponseID)
-			return
-		}
-		if len(pendingToolCallIDs) != 1 || pendingToolCallIDs[0] != "call-1" {
-			serverErrCh <- fmt.Errorf("pending tool call ids = %v, want [call-1]", pendingToolCallIDs)
-			return
-		}
-		if !strings.Contains(timelineLog.String(), "Event: websocket.response") {
-			serverErrCh <- errors.New("websocket timeline did not capture downstream response")
-			return
-		}
 		serverErrCh <- nil
 	}))
 	defer server.Close()
+	defer closeStreams()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
 	}
-	defer func() {
-		errClose := conn.Close()
-		if errClose != nil {
-			t.Fatalf("close websocket: %v", errClose)
-		}
-	}()
+	defer func() { _ = conn.Close() }()
 
-	_, outputItemPayload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read output item websocket message: %v", errReadMessage)
+	_, payload, errRead := readResponsesWebsocketTestMessage(t, conn)
+	if errRead != nil {
+		t.Fatalf("read completion websocket message: %v", errRead)
 	}
-	if got := ojson.GetBytesNoCopy(outputItemPayload, "type").String(); got != "response.output_item.done" {
-		t.Fatalf("output item payload type = %s, want response.output_item.done", got)
+	if got := ojson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("payload type = %q, want %q", got, wsEventTypeCompleted)
 	}
-
-	_, payload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read completion websocket message: %v", errReadMessage)
+	select {
+	case <-cancelCalled:
+	case <-time.After(time.Second):
+		t.Fatal("stream context was not canceled after response.completed")
 	}
-	if ojson.GetBytesNoCopy(payload, "type").String() != wsEventTypeCompleted {
-		t.Fatalf("payload type = %s, want %s", ojson.GetBytesNoCopy(payload, "type").String(), wsEventTypeCompleted)
-	}
-	if strings.Contains(string(payload), "response.done") {
-		t.Fatalf("payload unexpectedly rewrote completed event: %s", payload)
-	}
-	if preserve {
-		if string(payload) != `{"type":"response.completed","response":{"id":"resp-1","output":[]}}` {
-			t.Fatalf("native completion changed: %s", payload)
-		}
-	} else if got := ojson.GetBytesNoCopy(payload, "response.output.0.id").String(); got != "call-1" {
-		t.Fatalf("downstream completion output id = %q, want call-1; payload=%s", got, payload)
-	}
-
-	if errServer := <-serverErrCh; errServer != nil {
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
 		t.Fatalf("server error: %v", errServer)
 	}
 }
@@ -2686,12 +3098,13 @@ func TestForwardResponsesWebsocketTreatsResponseDoneAsTerminalWithoutRewriting(t
 		close(errCh)
 
 		timelineLog := newInMemoryWebsocketTimelineLog()
-		completedOutput, completedResponseID, pendingToolCallIDs, errMsg, err := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+		completedOutput, errMsg, _, err := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 			ctx,
 			newResponsesWebsocketWriter(conn),
 			func(...interface{}) {},
 			data,
 			errCh,
+			nil,
 			timelineLog,
 			"session-1",
 		)
@@ -2705,14 +3118,6 @@ func TestForwardResponsesWebsocketTreatsResponseDoneAsTerminalWithoutRewriting(t
 		}
 		if ojson.GetBytesNoCopy(completedOutput, "0.id").String() != "out-1" {
 			serverErrCh <- errors.New("done output not captured")
-			return
-		}
-		if completedResponseID != "resp-1" {
-			serverErrCh <- fmt.Errorf("completed response id = %q, want resp-1", completedResponseID)
-			return
-		}
-		if len(pendingToolCallIDs) != 0 {
-			serverErrCh <- fmt.Errorf("pending tool call ids = %v, want empty", pendingToolCallIDs)
 			return
 		}
 		serverErrCh <- nil
@@ -2737,6 +3142,10 @@ func TestForwardResponsesWebsocketTreatsResponseDoneAsTerminalWithoutRewriting(t
 	}
 	if got := ojson.GetBytesNoCopy(payload, "type").String(); got != "response.done" {
 		t.Fatalf("payload type = %s, want response.done; payload=%s", got, payload)
+	}
+
+	if got := ojson.GetBytes(payload, "response.id").String(); got != "resp-1" {
+		t.Fatalf("downstream response ID = %q, want resp-1", got)
 	}
 
 	if errServer := <-serverErrCh; errServer != nil {
@@ -2781,6 +3190,15 @@ func TestResponsesUpstreamErrorBodyDrivesExposure(t *testing.T) {
 		want   bool
 	}{
 		{name: "bad request", status: http.StatusBadRequest, body: "bad request", want: true},
+		{name: "model outside catalog", status: http.StatusBadRequest, body: `{"error":{"code":"model_not_found"}}`, want: true},
+		{name: "model access", status: http.StatusForbidden, body: `{"error":{"code":"model_not_found"}}`, want: true},
+		{name: "workspace hook", status: http.StatusForbidden, body: `{"error":{"code":"inference_hook_denied"}}`, want: true},
+		{name: "workspace selected", status: http.StatusForbidden, body: `{"error":{"code":"invalid_workspace_selected"}}`, want: true},
+		{name: "workspace access", status: http.StatusForbidden, body: `{"detail":{"code":"codex_workspace_access_denied"}}`, want: true},
+		{name: "workspace access with server failure", status: http.StatusServiceUnavailable, body: `{"detail":{"code":"codex_workspace_access_denied"}}`},
+		{name: "uncoded workspace error", status: http.StatusForbidden, body: "invalid_workspace_selected"},
+		{name: "permission failure", status: http.StatusForbidden, body: `{"error":{"type":"permission_error","message":"model_not_found"}}`},
+		{name: "authentication failure", status: http.StatusUnauthorized, body: `{"error":{"code":"model_not_found"}}`},
 		{name: "conflict", status: http.StatusConflict, body: "conflict", want: true},
 		{name: "entity too large", status: http.StatusRequestEntityTooLarge, body: "too large", want: true},
 		{name: "unprocessable", status: http.StatusUnprocessableEntity, body: "unprocessable", want: true},
@@ -2850,87 +3268,131 @@ func TestResponsesUpstreamErrorBodyDrivesExposure(t *testing.T) {
 
 func TestForwardResponsesWebsocketTreatsErrorPayloadAsTerminal(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	workspace := base64.StdEncoding.EncodeToString([]byte(`{"error":{"code":"invalid_workspace_selected","message":"private"}}`))
+	for _, tc := range []struct {
+		name, payload string
+		wantPayload   string
+		status        int
+	}{
+		{"request error", `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"invalid request"}}`, "", http.StatusBadRequest},
+		{"request rejection", `{"type":"error","event_id":"turn-2","error":{"type":"invalid_request_error","code":"unsupported_value","message":"invalid input"}}`, `{"type":"error","status":400,"event_id":"turn-2","error":{"type":"invalid_request_error","code":"unsupported_value","message":"invalid input"}}`, http.StatusBadRequest},
+		{"native plan error", `{"type":"error","error":{"code":"usage_not_included","message":"upgrade required"}}`, "", http.StatusTooManyRequests},
+		{"typed plan error", `{"type":"error","error":{"type":"usage_not_included","message":"upgrade required"}}`, `{"type":"error","status":429,"error":{"type":"usage_not_included","message":"upgrade required"}}`, http.StatusTooManyRequests},
+		{"plan reset", `{"type":"error","status_code":429,"error":{"code":"usage_limit_reached","resets_at":2000000000}}`, `{"type":"error","status_code":429,"error":{"code":"usage_limit_reached","type":"usage_limit_reached","resets_at":2000000000}}`, http.StatusTooManyRequests},
+		{"native policy capacity", `{"type":"error","error":{"code":"policy_capacity_unavailable","message":"busy"}}`, "", http.StatusBadGateway},
+		{"native spend limit", `{"type":"error","error":{"code":"project_spend_limit_exceeded","headers":{"retry-after":"300"}}}`, "", http.StatusBadGateway},
+		{"native access rejection", `{"type":"response.failed","response":{"error":{"code":"access_program_not_enabled","message":"access denied"}}}`, "", http.StatusBadGateway},
+		{"access rejection", `{"type":"error","status_code":403,"error":{"code":"access_program_not_enabled","message":"access denied"}}`, "", http.StatusForbidden},
+		{"workspace detail", `{"type":"error","status":"403","status_code":403,"detail":{"code":"codex_workspace_access_denied"}}`, `{"type":"error","status":403,"detail":{"code":"codex_workspace_access_denied"}}`, http.StatusForbidden},
+		{"workspace header", `{"type":"error","status":403,"headers":{"x-error-json":"` + workspace + `","x-request-id":"r1"}}`, `{"type":"error","status":403,"error":{"code":"invalid_workspace_selected"},"headers":{"x-request-id":"r1"}}`, http.StatusForbidden},
+		{"workspace body priority", `{"type":"error","status":403,"error":{"code":"access_program_not_enabled","headers":{"X-Error-Json":"` + workspace + `","retry-after":"3"}}}`, `{"type":"error","status":403,"error":{"code":"access_program_not_enabled","headers":{"retry-after":"3"}}}`, http.StatusForbidden},
+		{"unknown model", `{"type":"error","status":404,"error":{"code":"model_not_found","message":"unknown model"}}`, "", http.StatusNotFound},
+		{"context window", `{"type":"error","status":400,"error":{"code":"context_too_large","message":"too long"}}`, `{"type":"error","status":400,"error":{"code":"context_length_exceeded","message":"too long"}}`, http.StatusBadRequest},
+		{"slow down", `{"type":"error","error":{"code":"slow_down","message":"retry later"}}`, `{"type":"error","status":503,"error":{"code":"slow_down","message":"retry later"}}`, http.StatusBadGateway},
+		{"quota error", `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"quota exhausted"}}`, "", http.StatusTooManyRequests},
+		{"quota response", `{"type":"response.failed","response":{"error":{"status_code":429,"type":"usage_limit_reached","message":"quota exhausted"}}}`, "", http.StatusTooManyRequests},
+		{"typeless request error", `{"error":{"status_code":400,"type":"invalid_request_error","message":"invalid request"}}`, `{"status":400,"error":{"status_code":400,"type":"invalid_request_error","message":"invalid request"},"type":"error"}`, http.StatusBadRequest},
+		{"typeless nested quota", `{"body":{"status":429,"error":{"type":"usage_limit_reached","message":"quota exhausted"},"headers":{"retry-after":"12","set-cookie":"internal"}}}`, `{"type":"error","error":{"type":"usage_limit_reached","message":"quota exhausted"},"status":429,"headers":{"Retry-After":"12"}}`, http.StatusTooManyRequests},
+		{"inferred rate limit", `{"type":"error","error":{"code":"rate_limit_exceeded","message":"too many requests"}}`, `{"type":"error","error":{"code":"rate_limit_exceeded","message":"too many requests"},"status":429}`, http.StatusTooManyRequests},
+		{"scalar message", `{"type":"error","status":429,"error":"too many requests"}`, `{"type":"error","status":429,"error":{"message":"too many requests"}}`, http.StatusTooManyRequests},
+		{"flat rate limit", `{"code":"rate_limit_exceeded","message":"busy"}`, `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"busy"}}`, http.StatusTooManyRequests},
+		{"flat quota", `{"type":"error","error_type":"usage_limit_reached","message":"limit reached","resets_at":2000000000}`, `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"limit reached","resets_at":2000000000}}`, http.StatusTooManyRequests},
+		{"billing quota", `{"type":"error","status":402,"error":{"code":"credit_balance_exhausted","message":"credit empty"}}`, `{"type":"error","status":429,"error":{"code":"credit_balance_exhausted","message":"credit empty"}}`, http.StatusTooManyRequests},
+		{"turn capacity", `{"type":"error","error":{"code":"turn_rate_limit_exceeded","message":"busy"}}`, `{"type":"error","error":{"code":"turn_rate_limit_exceeded","message":"busy"},"status":429}`, http.StatusTooManyRequests},
+		{"quota status alias", `{"type":"error","status_code":429,"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}}`, "", http.StatusTooManyRequests},
+	} {
+		for _, metadata := range []string{"", "handshake", "buffered"} {
+			t.Run(tc.name+"/"+metadata, func(t *testing.T) {
+				serverErrCh := make(chan error, 1)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+					if err != nil {
+						serverErrCh <- err
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+					ctx.Request = r
 
-	serverErrCh := make(chan error, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
-		if err != nil {
-			serverErrCh <- err
-			return
+					data := make(chan []byte, 2)
+					errCh := make(chan *interfaces.ErrorMessage)
+					headers := http.Header{}
+					if metadata != "" {
+						headers.Set(wsTurnStateHeader, "turn-1")
+					}
+					if metadata == "buffered" {
+						data <- []byte(`{"type":"codex.response.metadata","metadata":{"conversation_id":"conversation-1"}}`)
+					}
+					data <- []byte(tc.payload)
+					close(data)
+					close(errCh)
+
+					probes := 0
+					_, errMsg, replay, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+						ctx, newResponsesWebsocketWriter(conn), func(...interface{}) {}, data, errCh,
+						headers, newInMemoryWebsocketTimelineLog(), "session-1",
+						responsesWebsocketForwardOptions{
+							allowTranscriptReplayBeforeOutput: true,
+							suppressError: func(*interfaces.ErrorMessage) bool {
+								probes++
+								return false
+							},
+						},
+					)
+					if errForward != nil && !errors.Is(errForward, websocket.ErrCloseSent) {
+						serverErrCh <- errForward
+						return
+					}
+					if errMsg == nil || errMsg.StatusCode != tc.status || replay || probes != 1 {
+						serverErrCh <- fmt.Errorf("terminal result: error=%v replay=%t probes=%d; want status=%d and one probe", errMsg, replay, probes, tc.status)
+						return
+					}
+					serverErrCh <- nil
+				}))
+				defer server.Close()
+
+				conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), http.Header{"User-Agent": {"codex_cli_rs/1.0"}})
+				if errDial != nil {
+					t.Fatal(errDial)
+				}
+				defer func() { _ = conn.Close() }()
+				if metadata != "" {
+					_, payload, errRead := readResponsesWebsocketTestMessage(t, conn)
+					if errRead != nil {
+						t.Fatal(errRead)
+					}
+					if ojson.GetBytes(payload, "type").String() != "response.metadata" || ojson.GetBytes(payload, "headers").Get(wsTurnStateHeader).String() != "turn-1" {
+						t.Fatalf("turn state metadata = %s", payload)
+					}
+				}
+				if metadata == "buffered" {
+					_, payload, errRead := readResponsesWebsocketTestMessage(t, conn)
+					if errRead != nil {
+						t.Fatal(errRead)
+					}
+					if ojson.GetBytes(payload, "type").String() != "codex.response.metadata" {
+						t.Fatalf("buffered metadata = %s", payload)
+					}
+				}
+				_, payload, errRead := readResponsesWebsocketTestMessage(t, conn)
+				if errRead != nil {
+					t.Fatal(errRead)
+				}
+				if tc.wantPayload == "" {
+					if string(payload) != tc.payload {
+						t.Fatalf("terminal payload = %s, want original %s", payload, tc.payload)
+					}
+				} else {
+					assertJSONSemanticallyEqual(t, payload, tc.wantPayload)
+				}
+				if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+					t.Fatal(errServer)
+				}
+				if _, extra, errRead := readResponsesWebsocketTestMessage(t, conn); errRead == nil {
+					t.Fatalf("received another payload after the terminal error: %s", extra)
+				}
+			})
 		}
-		defer func() { _ = conn.Close() }()
-
-		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-		ctx.Request = r
-
-		data := make(chan []byte, 1)
-		errCh := make(chan *interfaces.ErrorMessage)
-		data <- []byte(`{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"invalid request"}}`)
-		close(data)
-		close(errCh)
-
-		_, _, _, errMsg, err := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
-			ctx,
-			newResponsesWebsocketWriter(conn),
-			func(...interface{}) {},
-			data,
-			errCh,
-			newInMemoryWebsocketTimelineLog(),
-			"session-1",
-		)
-		if err != nil && !errors.Is(err, websocket.ErrCloseSent) {
-			serverErrCh <- err
-			return
-		}
-		if errMsg == nil {
-			serverErrCh <- errors.New("expected websocket error message")
-			return
-		}
-		if errMsg.StatusCode != http.StatusBadRequest {
-			serverErrCh <- fmt.Errorf("websocket error status = %d, want %d", errMsg.StatusCode, http.StatusBadRequest)
-			return
-		}
-		if errMsg.Error == nil || !strings.Contains(errMsg.Error.Error(), "invalid request") {
-			serverErrCh <- fmt.Errorf("websocket error = %v, want invalid request", errMsg.Error)
-			return
-		}
-		serverErrCh <- nil
-	}))
-	defer server.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
-	}
-	defer func() {
-		errClose := conn.Close()
-		if errClose != nil {
-			t.Fatalf("close websocket: %v", errClose)
-		}
-	}()
-
-	_, payload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read websocket message: %v", errReadMessage)
-	}
-	if got := ojson.GetBytesNoCopy(payload, "type").String(); got != wsEventTypeError {
-		t.Fatalf("payload type = %s, want %s; payload=%s", got, wsEventTypeError, payload)
-	}
-
-	if errServer := <-serverErrCh; errServer != nil {
-		t.Fatalf("server error: %v", errServer)
-	}
-}
-
-func TestRecordPendingToolCallIDsFromPayloadDropsSatisfiedCalls(t *testing.T) {
-	pending := map[string]struct{}{}
-	payload := []byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call-1","id":"fc-1"},{"type":"function_call_output","call_id":"call-1","id":"out-1"},{"type":"custom_tool_call","call_id":"call-2","id":"ctc-1"},{"type":"custom_tool_call_output","call_id":"call-2","id":"custom-out-1"}]}}`)
-
-	recordPendingToolCallIDsFromPayload(pending, payload)
-
-	if len(pending) != 0 {
-		t.Fatalf("pending tool call ids = %v, want empty", sortedStringSet(pending))
 	}
 }
 
@@ -2960,12 +3422,13 @@ func TestForwardResponsesWebsocketLogsAttemptedResponseOnWriteFailure(t *testing
 			return
 		}
 
-		_, _, _, _, err = (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+		_, _, _, err = (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 			ctx,
 			newResponsesWebsocketWriter(conn),
 			func(...interface{}) {},
 			data,
 			errCh,
+			nil,
 			timelineLog,
 			"session-1",
 		)
@@ -2994,8 +3457,668 @@ func TestForwardResponsesWebsocketLogsAttemptedResponseOnWriteFailure(t *testing
 		_ = conn.Close()
 	}()
 
-	if errServer := <-serverErrCh; errServer != nil {
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
 		t.Fatalf("server error: %v", errServer)
+	}
+}
+
+func TestForwardResponsesWebsocketDeliversPreviousResponseErrorAfterOutput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	for _, tc := range []struct {
+		name  string
+		event string
+	}{
+		{"created", `{"type":"response.created","response":{"id":"resp-1"}}`},
+		{"in progress", `{"type":"response.in_progress","response":{"id":"resp-1"}}`},
+		{"output item", `{"type":"response.output_item.done","item":{"id":"out-partial","type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]},"output_index":0}`},
+		{"model header", `{"type":"response.metadata","headers":{"x-codex-turn-state":"state-1","openai-model":"test-model"}}`},
+		{"verification", `{"type":"response.metadata","headers":{"x-codex-turn-state":"state-1"},"metadata":{"openai_verification_recommendation":["verify"]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serverErrCh := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+				if err != nil {
+					serverErrCh <- err
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = r
+
+				data := make(chan []byte)
+				errCh := make(chan *interfaces.ErrorMessage, 1)
+				go func() {
+					data <- []byte("data: " + tc.event + "\n\n")
+					errCh <- &interfaces.ErrorMessage{
+						StatusCode: http.StatusBadRequest,
+						Error: websocketPinnedFailoverStatusError{
+							status: http.StatusBadRequest,
+							msg:    `{"error":{"message":"previous response with id 'resp-1' not found","type":"invalid_request_error","code":"previous_response_not_found"}}`,
+						},
+						Addon: http.Header{"x-request-id": {"req-previous-response"}},
+					}
+					close(errCh)
+					close(data)
+				}()
+
+				_, errMsg, replay, errForward := h.forwardResponsesWebsocket(
+					ctx, newResponsesWebsocketWriter(conn), func(...interface{}) {}, data, errCh,
+					nil, newInMemoryWebsocketTimelineLog(), "session-1",
+					responsesWebsocketForwardOptions{
+						suppressError:                     func(*interfaces.ErrorMessage) bool { return true },
+						allowTranscriptReplayBeforeOutput: true,
+					},
+				)
+				if replay || !errors.Is(errForward, websocket.ErrCloseSent) || !shouldRetryResponsesWebsocketTranscriptReplay(errMsg) {
+					serverErrCh <- fmt.Errorf("expected terminal previous-response error after output, got replay=%t error=%v close=%v", replay, errMsg, errForward)
+					return
+				}
+				serverErrCh <- nil
+			}))
+			defer server.Close()
+			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), http.Header{"User-Agent": {"codex_cli_rs/1.0"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+
+			_, first, errRead := readResponsesWebsocketTestMessage(t, conn)
+			if errRead != nil || string(first) != tc.event {
+				t.Fatalf("first frame = %s, want %s, err = %v", first, tc.event, errRead)
+			}
+			_, payload, errRead := readResponsesWebsocketTestMessage(t, conn)
+			if errRead != nil {
+				t.Fatal(errRead)
+			}
+			terminal := ojson.ParseBytes(payload)
+			if terminal.Get("type").String() != wsEventTypeError || terminal.Get("status").Int() != http.StatusBadRequest ||
+				terminal.Get("error.code").String() != "previous_response_not_found" || terminal.Get("headers.x-request-id").String() != "req-previous-response" {
+				t.Fatalf("terminal frame = %s", payload)
+			}
+			if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+				t.Fatal(errServer)
+			}
+		})
+	}
+}
+
+func TestForwardResponsesWebsocketPrioritizesPendingErrorWhenDataCloses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+
+		data := make(chan []byte)
+		errCh := make(chan *interfaces.ErrorMessage, 1)
+		errCh <- &interfaces.ErrorMessage{
+			StatusCode: http.StatusBadRequest,
+			Error: websocketPinnedFailoverStatusError{
+				status: http.StatusBadRequest,
+				msg:    `{"error":{"message":"previous response with id 'resp-1' not found","type":"invalid_request_error","code":"previous_response_not_found"}}`,
+			},
+		}
+		close(errCh)
+		close(data)
+
+		_, errMsg, replayAllowed, err := h.forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			nil,
+			newInMemoryWebsocketTimelineLog(),
+			"session-1",
+			responsesWebsocketForwardOptions{allowTranscriptReplayBeforeOutput: true},
+		)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		if errMsg == nil {
+			serverErrCh <- errors.New("expected pending previous_response_not_found error")
+			return
+		}
+		if !replayAllowed {
+			serverErrCh <- errors.New("expected pending error to allow transcript replay")
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
+}
+
+func TestForwardResponsesWebsocketReplaysConnectionLimitBeforeOutput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+
+		data := make(chan []byte)
+		errCh := make(chan *interfaces.ErrorMessage, 1)
+		errCh <- &interfaces.ErrorMessage{
+			StatusCode: http.StatusTooManyRequests,
+			Error:      errors.New(`{"error":{"code":"websocket_connection_limit_reached","message":"too many websockets"}}`),
+		}
+		close(errCh)
+		close(data)
+
+		_, errMsg, replayAllowed, err := h.forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			nil,
+			newInMemoryWebsocketTimelineLog(),
+			"session-1",
+			responsesWebsocketForwardOptions{allowTranscriptReplayBeforeOutput: true},
+		)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		if errMsg == nil {
+			serverErrCh <- errors.New("expected websocket connection limit error")
+			return
+		}
+		if !replayAllowed {
+			serverErrCh <- errors.New("expected websocket connection limit to allow transcript replay")
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
+}
+
+func TestForwardResponsesWebsocketDoesNotWaitForFinalErrorAfterDataCloses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+
+		data := make(chan []byte)
+		errCh := make(chan *interfaces.ErrorMessage)
+		close(data)
+
+		_, errMsg, replayAllowed, err := h.forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			nil,
+			newInMemoryWebsocketTimelineLog(),
+			"session-1",
+			responsesWebsocketForwardOptions{allowTranscriptReplayBeforeOutput: true},
+		)
+		if !errors.Is(err, websocket.ErrCloseSent) {
+			serverErrCh <- fmt.Errorf("expected closed websocket, got %v", err)
+			return
+		}
+		if errMsg == nil || errMsg.Error == nil || !strings.Contains(errMsg.Error.Error(), "stream closed before response.completed") {
+			serverErrCh <- fmt.Errorf("expected stream closed error, got %v", errMsg)
+			return
+		}
+		if replayAllowed {
+			serverErrCh <- errors.New("stream closed error must not allow transcript replay")
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_, _, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
+	if !websocket.IsCloseError(errReadMessage, websocket.CloseAbnormalClosure) {
+		t.Fatalf("expected closed websocket for an empty upstream stream, got %v", errReadMessage)
+	}
+
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
+}
+
+func TestForwardResponsesWebsocketIgnoresErrorAfterCompleted(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+
+		data := make(chan []byte)
+		errCh := make(chan *interfaces.ErrorMessage, 1)
+		go func() {
+			data <- []byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"output\":[{\"type\":\"message\",\"id\":\"out-1\"}]}}\n\n")
+			errCh <- &interfaces.ErrorMessage{
+				StatusCode: http.StatusBadRequest,
+				Error:      errors.New("late upstream error"),
+			}
+			close(data)
+			close(errCh)
+		}()
+
+		completedOutput, errMsg, replayAllowed, err := h.forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			nil,
+			newInMemoryWebsocketTimelineLog(),
+			"session-1",
+			responsesWebsocketForwardOptions{allowTranscriptReplayBeforeOutput: true},
+		)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		if errMsg != nil {
+			serverErrCh <- fmt.Errorf("late error after completed was not ignored: %v", errMsg)
+			return
+		}
+		if replayAllowed {
+			serverErrCh <- errors.New("completed response must not allow transcript replay")
+			return
+		}
+		if got := ojson.GetBytes(completedOutput, "0.id").String(); got != "out-1" {
+			serverErrCh <- fmt.Errorf("completed output id = %s, want out-1", got)
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_, payload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read completed websocket message: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("payload type = %s, want %s: %s", got, wsEventTypeCompleted, payload)
+	}
+	_, _, errReadMessage = readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage == nil {
+		t.Fatal("expected websocket close after completed, got extra message")
+	}
+
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
+}
+
+func TestForwardResponsesWebsocketForwardsPinnedAuthFailureAfterPayload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+
+		data := make(chan []byte, 2)
+		errCh := make(chan *interfaces.ErrorMessage)
+		data <- []byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}}` + "\n\n")
+		data <- []byte(`data: {"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"status_code":401,"type":"authentication_error","code":"invalid_api_key","message":"invalid token"}}}` + "\n\n")
+		close(data)
+		close(errCh)
+
+		_, errMsg, replayAllowed, errForward := h.forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			nil,
+			newInMemoryWebsocketTimelineLog(),
+			"session-1",
+			responsesWebsocketForwardOptions{
+				suppressError:                     func(*interfaces.ErrorMessage) bool { return true },
+				allowTranscriptReplayBeforeOutput: true,
+			},
+		)
+		if errForward != nil && !errors.Is(errForward, websocket.ErrCloseSent) {
+			serverErrCh <- errForward
+			return
+		}
+		if replayAllowed {
+			serverErrCh <- errors.New("non-replayable response.failed must not allow transcript replay")
+			return
+		}
+		if errMsg == nil || errMsg.Error == nil || !strings.Contains(errMsg.Error.Error(), "invalid token") {
+			serverErrCh <- fmt.Errorf("response.failed error = %v, want invalid token", errMsg)
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_, payload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read partial websocket message: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(payload, "type").String(); got != "response.output_item.done" {
+		t.Fatalf("first payload type = %s, want response.output_item.done: %s", got, payload)
+	}
+
+	_, payload, errReadMessage = readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read response.failed websocket message: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(payload, "type").String(); got != wsEventTypeFailed {
+		t.Fatalf("payload type = %s, want %s: %s", got, wsEventTypeFailed, payload)
+	}
+	if got := ojson.GetBytes(payload, "response.error.code").String(); got != "invalid_api_key" {
+		t.Fatalf("response.failed error code = %q, want invalid_api_key: %s", got, payload)
+	}
+
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
+}
+
+func TestForwardResponsesWebsocketTreatsResponseIncompleteAsTerminalAfterPartialOutput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	serverErrCh := make(chan error, 1)
+	incompletePayload := []byte(`{"type":"response.incomplete","sequence_number":3,"response":{"id":"resp-1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+
+		data := make(chan []byte, 3)
+		errCh := make(chan *interfaces.ErrorMessage)
+		data <- []byte(`{"type":"response.created","response":{"id":"resp-1"}}`)
+		data <- []byte(`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"partial"}`)
+		data <- incompletePayload
+
+		_, errMsg, replayAllowed, errForward := h.forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			nil,
+			newInMemoryWebsocketTimelineLog(),
+			"session-1",
+			responsesWebsocketForwardOptions{allowTranscriptReplayBeforeOutput: true},
+		)
+		close(data)
+		close(errCh)
+		if errForward != nil {
+			serverErrCh <- errForward
+			return
+		}
+		if replayAllowed {
+			serverErrCh <- errors.New("response.incomplete after partial output must not allow transcript replay")
+			return
+		}
+		if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest || errMsg.Error == nil ||
+			errMsg.Error.Error() != "Incomplete response returned, reason: max_output_tokens" {
+			serverErrCh <- fmt.Errorf("response.incomplete error = %#v", errMsg)
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	for _, wantType := range []string{"response.created", "response.output_text.delta", "response.incomplete"} {
+		_, payload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
+		if errReadMessage != nil {
+			t.Fatalf("read %s websocket message: %v", wantType, errReadMessage)
+		}
+		if got := ojson.GetBytes(payload, "type").String(); got != wantType {
+			t.Fatalf("payload type = %s, want %s: %s", got, wantType, payload)
+		}
+		if wantType == "response.incomplete" && !bytes.Equal(payload, incompletePayload) {
+			t.Fatalf("response.incomplete payload changed: got %s want %s", payload, incompletePayload)
+		}
+	}
+
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
+	if _, _, errReadMessage := readResponsesWebsocketTestMessage(t, conn); errReadMessage == nil {
+		t.Fatal("unexpected websocket message after response.incomplete")
+	}
+}
+
+func TestForwardResponsesWebsocketReplaysResponseFailedBeforeOutput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{RequestLog: true}, nil))
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+
+		data := make(chan []byte, 1)
+		errCh := make(chan *interfaces.ErrorMessage)
+		data <- []byte(`data: {"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"message":"No response found for previous_response_id resp-old"}}}` + "\n\n")
+		close(data)
+		close(errCh)
+
+		_, errMsg, replayAllowed, errForward := h.forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			nil,
+			newInMemoryWebsocketTimelineLog(),
+			"session-1",
+			responsesWebsocketForwardOptions{allowTranscriptReplayBeforeOutput: true},
+		)
+		if errForward != nil {
+			serverErrCh <- errForward
+			return
+		}
+		if errMsg == nil || !replayAllowed {
+			serverErrCh <- fmt.Errorf("response.failed previous_response_id error should allow replay, err=%v replay=%t", errMsg, replayAllowed)
+			return
+		}
+		if _, exists := ctx.Get("API_RESPONSE_ERROR"); exists {
+			serverErrCh <- errors.New("forwarded upstream error payload was duplicated as API_RESPONSE_ERROR")
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
+}
+
+func TestForwardResponsesWebsocketDoesNotBridgeTurnStateBeforeReplayBoundary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, errUpgrade := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			serverErrCh <- errUpgrade
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+
+		data := make(chan []byte, 1)
+		errCh := make(chan *interfaces.ErrorMessage)
+		data <- []byte("data: {\"type\":\"response.subscription_usage\",\"subscription\":{\"tier\":\"private-tier\"}}\n\n" +
+			"data: {\"type\":\"codex.rate_limits\",\"rate_limits\":[]}\n\n" +
+			"data: {\"type\":\"response.metadata\",\"headers\":{\"X-Codex-Turn-State\":[\"state-1\"]}}\n\n" +
+			"data: {\"type\":\"codex.response.metadata\",\"metadata\":{\"conversation_id\":\"conv-old\"}}\n\n" +
+			"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-1\",\"status\":\"failed\",\"error\":{\"message\":\"No response found for previous_response_id resp-old\"}}}\n\n")
+		close(data)
+		close(errCh)
+		upstreamHeaders := http.Header{}
+		upstreamHeaders.Set(wsTurnStateHeader, "state-1")
+
+		_, errMsg, replayAllowed, errForward := h.forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			upstreamHeaders,
+			newInMemoryWebsocketTimelineLog(),
+			"session-1",
+			responsesWebsocketForwardOptions{allowTranscriptReplayBeforeOutput: true},
+		)
+		if errForward != nil {
+			serverErrCh <- errForward
+			return
+		}
+		if errMsg == nil || !replayAllowed {
+			serverErrCh <- fmt.Errorf("response.failed should allow replay after protocol controls, err=%v replay=%t", errMsg, replayAllowed)
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, http.Header{"User-Agent": []string{"codex_cli_rs/1.0"}})
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_, payload, errRead := readResponsesWebsocketTestMessage(t, conn)
+	if errRead != nil {
+		t.Fatalf("read rate limits payload: %v", errRead)
+	}
+	if got := ojson.GetBytes(payload, "type").String(); got != "codex.rate_limits" {
+		t.Fatalf("payload type = %s, want codex.rate_limits: %s", got, payload)
+	}
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
+	_, payload, errRead = readResponsesWebsocketTestMessage(t, conn)
+	if errRead == nil {
+		t.Fatalf("unexpected payload before replay: %s", payload)
 	}
 }
 
@@ -3070,6 +4193,20 @@ func TestResponsesWebsocketMirrorsUpstreamMessageTooBigDisconnect(t *testing.T) 
 			executor := &websocketUpstreamDisconnectExecutor{provider: provider, subscribed: make(chan string, 1)}
 			manager := coreauth.NewManager(nil, nil, nil)
 			manager.RegisterExecutor(executor)
+			modelName := provider + "-disconnect-mirror-model"
+			auth := &coreauth.Auth{
+				ID:         "auth-" + modelName,
+				Provider:   provider,
+				Status:     coreauth.StatusActive,
+				Attributes: map[string]string{"websockets": "true"},
+			}
+			if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+				t.Fatalf("Register auth: %v", errRegister)
+			}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: modelName}})
+			t.Cleanup(func() {
+				registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+			})
 			base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 			h := NewOpenAIResponsesAPIHandler(base)
 
@@ -3092,13 +4229,15 @@ func TestResponsesWebsocketMirrorsUpstreamMessageTooBigDisconnect(t *testing.T) 
 				t.Fatal("timed out waiting for upstream disconnect subscription")
 			}
 
+			request := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1"}]}`, modelName)
+			sendResponsesWebsocketTestRequest(t, conn, request)
+			readErrCh := waitResponsesWebsocketReadyForDisconnect(t, conn)
 			executor.TriggerDisconnect(sessionID, &websocket.CloseError{
 				Code: websocket.CloseMessageTooBig,
 				Text: "message too big",
 			})
 
-			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			_, _, err = conn.ReadMessage()
+			err = <-readErrCh
 			var closeErr *websocket.CloseError
 			if !errors.As(err, &closeErr) {
 				t.Fatalf("expected downstream websocket close error, got %v", err)
@@ -3113,26 +4252,41 @@ func TestResponsesWebsocketMirrorsUpstreamMessageTooBigDisconnect(t *testing.T) 
 	}
 }
 
-func TestResponsesWebsocketSendsJSONErrorOnUpstreamCyberPolicyDisconnect(t *testing.T) {
+func newResponsesWebsocketDisconnectTestConn(t *testing.T, disconnectErr error) *websocket.Conn {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	executor := &websocketUpstreamDisconnectExecutor{provider: "codex", subscribed: make(chan string, 1)}
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(executor)
+	const modelName = "codex-disconnect-test-model"
+	auth := &coreauth.Auth{
+		ID:         "auth-" + modelName,
+		Provider:   "codex",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"websockets": "true"},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("Register auth: %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: modelName}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
 
 	router := gin.New()
 	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
 	server := httptest.NewServer(router)
-	defer server.Close()
+	t.Cleanup(server.Close)
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
 	}
-	defer func() { _ = conn.Close() }()
+	t.Cleanup(func() { _ = conn.Close() })
 
 	var sessionID string
 	select {
@@ -3141,11 +4295,26 @@ func TestResponsesWebsocketSendsJSONErrorOnUpstreamCyberPolicyDisconnect(t *test
 		t.Fatal("timed out waiting for upstream disconnect subscription")
 	}
 
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	request := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1"}]}`, modelName)
+	sendResponsesWebsocketTestRequest(t, conn, request)
+	// The readiness pong confirms the completed response writer has returned.
+	conn.SetPongHandler(func(string) error {
+		executor.TriggerDisconnect(sessionID, disconnectErr)
+		return nil
+	})
+	if errWrite := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)); errWrite != nil {
+		t.Fatalf("write readiness ping: %v", errWrite)
+	}
+	return conn
+}
+
+func TestResponsesWebsocketSendsJSONErrorOnUpstreamCyberPolicyDisconnect(t *testing.T) {
 	cyberPolicyErr := websocketPinnedFailoverStatusError{
 		status: http.StatusBadRequest,
 		msg:    `{"error":{"type":"invalid_request","code":"cyber_policy","message":"This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber","param":null}}`,
 	}
-	executor.TriggerDisconnect(sessionID, cyberPolicyErr)
+	conn := newResponsesWebsocketDisconnectTestConn(t, cyberPolicyErr)
 
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	msgType, payload, err := conn.ReadMessage()
@@ -3174,8 +4343,6 @@ func TestResponsesWebsocketSendsJSONErrorOnUpstreamCyberPolicyDisconnect(t *test
 }
 
 func TestResponsesWebsocketHidesNonClientUpstreamDisconnectErrors(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	tests := []struct {
 		name string
 		err  error
@@ -3202,31 +4369,7 @@ func TestResponsesWebsocketHidesNonClientUpstreamDisconnectErrors(t *testing.T) 
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			executor := &websocketUpstreamDisconnectExecutor{provider: "codex", subscribed: make(chan string, 1)}
-			manager := coreauth.NewManager(nil, nil, nil)
-			manager.RegisterExecutor(executor)
-			base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-			h := NewOpenAIResponsesAPIHandler(base)
-
-			router := gin.New()
-			router.GET("/v1/responses/ws", h.ResponsesWebsocket)
-			server := httptest.NewServer(router)
-			defer server.Close()
-
-			wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-			conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-			if err != nil {
-				t.Fatalf("dial websocket: %v", err)
-			}
-			defer func() { _ = conn.Close() }()
-
-			var sessionID string
-			select {
-			case sessionID = <-executor.subscribed:
-			case <-time.After(5 * time.Second):
-				t.Fatal("timed out waiting for upstream disconnect subscription")
-			}
-			executor.TriggerDisconnect(sessionID, tc.err)
+			conn := newResponsesWebsocketDisconnectTestConn(t, tc.err)
 
 			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			_, payload, errRead := conn.ReadMessage()
@@ -3236,7 +4379,10 @@ func TestResponsesWebsocketHidesNonClientUpstreamDisconnectErrors(t *testing.T) 
 			// Nothing may be written downstream: no error frame and no close frame
 			// carrying proxy-internal detail, so the client just reconnects.
 			var closeErr *websocket.CloseError
-			if errors.As(errRead, &closeErr) && closeErr.Code != websocket.CloseAbnormalClosure {
+			if !errors.As(errRead, &closeErr) {
+				t.Fatalf("expected downstream websocket closure, got %v", errRead)
+			}
+			if closeErr.Code != websocket.CloseAbnormalClosure {
 				t.Fatalf("non-client upstream error produced a close frame: %#v", closeErr)
 			}
 		})
@@ -3248,37 +4394,11 @@ func TestResponsesWebsocketHidesNonClientUpstreamDisconnectErrors(t *testing.T) 
 // with status 400 on the stream path and 502 through the disconnect channel. Both
 // must reach the client, because no credential rotation can satisfy the request.
 func TestResponsesWebsocketExposesCyberPolicyRegardlessOfStatus(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	const cyberPolicyBody = `{"error":{"type":"invalid_request","code":"cyber_policy","message":"This content was flagged for possible cybersecurity risk.","param":null}}`
 
 	for _, status := range []int{http.StatusBadRequest, http.StatusBadGateway, http.StatusInternalServerError} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			executor := &websocketUpstreamDisconnectExecutor{provider: "codex", subscribed: make(chan string, 1)}
-			manager := coreauth.NewManager(nil, nil, nil)
-			manager.RegisterExecutor(executor)
-			base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-			h := NewOpenAIResponsesAPIHandler(base)
-
-			router := gin.New()
-			router.GET("/v1/responses/ws", h.ResponsesWebsocket)
-			server := httptest.NewServer(router)
-			defer server.Close()
-
-			wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-			conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-			if err != nil {
-				t.Fatalf("dial websocket: %v", err)
-			}
-			defer func() { _ = conn.Close() }()
-
-			var sessionID string
-			select {
-			case sessionID = <-executor.subscribed:
-			case <-time.After(5 * time.Second):
-				t.Fatal("timed out waiting for upstream disconnect subscription")
-			}
-			executor.TriggerDisconnect(sessionID, websocketPinnedFailoverStatusError{status: status, msg: cyberPolicyBody})
+			conn := newResponsesWebsocketDisconnectTestConn(t, websocketPinnedFailoverStatusError{status: status, msg: cyberPolicyBody})
 
 			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			_, payload, errRead := conn.ReadMessage()
@@ -3293,42 +4413,13 @@ func TestResponsesWebsocketExposesCyberPolicyRegardlessOfStatus(t *testing.T) {
 }
 
 func TestResponsesWebsocketExposesTerminalOAuthError(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	executor := &websocketUpstreamDisconnectExecutor{provider: "codex", subscribed: make(chan string, 1)}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	h := NewOpenAIResponsesAPIHandler(base)
-
-	router := gin.New()
-	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
-	server := httptest.NewServer(router)
-	defer server.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
-	if errDial != nil {
-		t.Fatalf("dial websocket: %v", errDial)
-	}
-	defer func() { _ = conn.Close() }()
-
-	var sessionID string
-	select {
-	case sessionID = <-executor.subscribed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for upstream disconnect subscription")
-	}
-
 	terminalErr := coreauth.NewTerminalAuthError(&coreauth.Error{
 		Code:       "auth_unavailable",
 		Message:    "no auth available",
 		HTTPStatus: http.StatusServiceUnavailable,
 	}, errors.New(`token refresh failed with status 401: {"error":{"message":"Refresh credential has already been consumed; sign in again.","type":"invalid_request_error","code":"refresh_token_reused"}}`))
 
-	executor.TriggerDisconnect(sessionID, terminalErr)
-
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	conn := newResponsesWebsocketDisconnectTestConn(t, terminalErr)
 	_, payload, errRead := conn.ReadMessage()
 	if errRead != nil {
 		t.Fatalf("terminal OAuth rejection was hidden: %v", errRead)
@@ -3380,7 +4471,7 @@ func TestResponsesWebsocketTerminalErrorWrittenOnceAcrossForwardAndDisconnect(t 
 			defer wg.Done()
 			<-start
 			payload, _, errWrite := writeResponsesWebsocketTerminalError(writer, nil, errMsg, nil)
-			if !errors.Is(errWrite, websocket.ErrCloseSent) || ojson.GetBytesNoCopy(payload, "error.code").String() != "cyber_policy" {
+			if !errors.Is(errWrite, websocket.ErrCloseSent) || ojson.GetBytes(payload, "error.code").String() != "cyber_policy" {
 				resultCh <- fmt.Errorf("err-channel terminal write failed: err=%v payload=%s", errWrite, payload)
 			}
 		}()
@@ -3389,14 +4480,14 @@ func TestResponsesWebsocketTerminalErrorWrittenOnceAcrossForwardAndDisconnect(t 
 			<-start
 			payload := []byte(`{"type":"error","status":400,"error":{"type":"invalid_request","code":"cyber_policy","message":"blocked"}}`)
 			writtenPayload, _, errWrite := writeResponsesWebsocketTerminalError(writer, nil, errMsg, payload)
-			if !errors.Is(errWrite, websocket.ErrCloseSent) || ojson.GetBytesNoCopy(writtenPayload, "error.code").String() != "cyber_policy" {
+			if !errors.Is(errWrite, websocket.ErrCloseSent) || ojson.GetBytes(writtenPayload, "error.code").String() != "cyber_policy" {
 				resultCh <- fmt.Errorf("payload terminal write failed: err=%v payload=%s", errWrite, writtenPayload)
 			}
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
-			writer.closeForUpstreamDisconnect(errMsg.Error)
+			writer.closeForUpstreamDisconnect(errMsg.Error, nil)
 		}()
 		close(start)
 		wg.Wait()
@@ -3432,6 +4523,215 @@ func TestResponsesWebsocketTerminalErrorWrittenOnceAcrossForwardAndDisconnect(t 
 	}
 	if errServer := <-serverErrCh; errServer != nil {
 		t.Fatalf("server error: %v", errServer)
+	}
+}
+
+func TestResponsesWebsocketIgnoresInactiveProviderDisconnect(t *testing.T) {
+	codexExecutor := &websocketUpstreamDisconnectExecutor{provider: "codex", subscribed: make(chan string, 1)}
+	xaiExecutor := &websocketUpstreamDisconnectExecutor{provider: "xai", subscribed: make(chan string, 1)}
+	conn, codexModel, xaiModel := newResponsesWebsocketProviderTestConn(
+		t,
+		codexExecutor,
+		xaiExecutor,
+		"inactive-disconnect-model",
+	)
+
+	var codexSessionID string
+	select {
+	case codexSessionID = <-codexExecutor.subscribed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Codex disconnect subscription")
+	}
+	select {
+	case xaiSessionID := <-xaiExecutor.subscribed:
+		if xaiSessionID != codexSessionID {
+			t.Fatalf("xAI session ID = %q, want %q", xaiSessionID, codexSessionID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for xAI disconnect subscription")
+	}
+
+	for _, request := range []string{
+		fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-codex"}]}`, codexModel),
+		fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-xai-1"}]}`, xaiModel),
+	} {
+		sendResponsesWebsocketTestRequest(t, conn, request)
+	}
+
+	disconnectReady := make(chan struct{}, 1)
+	disconnectRelease := make(chan struct{})
+	codexExecutor.DelayNextDisconnect(disconnectReady, disconnectRelease)
+	if delivered := codexExecutor.TriggerDisconnect(codexSessionID, errors.New("stale Codex disconnect")); !delivered {
+		t.Fatal("Codex disconnect was not delivered")
+	}
+	select {
+	case <-disconnectReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stale Codex disconnect processing")
+	}
+	request := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-codex-2"}]}`, codexModel)
+	sendResponsesWebsocketTestRequest(t, conn, request)
+	close(disconnectRelease)
+	request = fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-codex-3"}]}`, codexModel)
+	sendResponsesWebsocketTestRequest(t, conn, request)
+
+	activeDisconnectReady := make(chan struct{}, 1)
+	activeDisconnectRelease := make(chan struct{})
+	codexExecutor.DelayNextDisconnect(activeDisconnectReady, activeDisconnectRelease)
+	if delivered := codexExecutor.TriggerDisconnect(codexSessionID, &websocket.CloseError{
+		Code: websocket.CloseMessageTooBig,
+		Text: "message too big",
+	}); !delivered {
+		t.Fatal("active Codex disconnect was not delivered")
+	}
+	select {
+	case <-activeDisconnectReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for active Codex disconnect processing")
+	}
+	request = fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-codex-4"}]}`, codexModel)
+	sendResponsesWebsocketTestRequest(t, conn, request)
+	readErrCh := waitResponsesWebsocketReadyForDisconnect(t, conn)
+	close(activeDisconnectRelease)
+	select {
+	case errRead := <-readErrCh:
+		var closeErr *websocket.CloseError
+		if !errors.As(errRead, &closeErr) ||
+			closeErr.Code != websocket.CloseMessageTooBig ||
+			closeErr.Text != "message too big" {
+			t.Fatalf("active Codex disconnect close error = %v, want 1009 message too big", errRead)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for active Codex disconnect")
+	}
+}
+
+func TestResponsesWebsocketInactiveProviderDisconnectForcesReplayOnReturn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const sourceModel = "codex-inactive-disconnect-replay-source"
+	const targetModel = "claude-provider-route-target"
+	routeStarted := make(chan struct{}, 1)
+	routeRelease := make(chan struct{}, 1)
+	codexExecutor := &websocketUpstreamDisconnectExecutor{provider: "codex", subscribed: make(chan string, 1)}
+	claudeExecutor := &websocketDirectCaptureExecutor{
+		provider: "claude",
+		started:  routeStarted,
+		release:  routeRelease,
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(codexExecutor)
+	manager.RegisterExecutor(claudeExecutor)
+	codexAuth := &coreauth.Auth{
+		ID:         "auth-codex-inactive-disconnect-replay",
+		Provider:   "codex",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"websockets": "true"},
+	}
+	claudeAuth := &coreauth.Auth{
+		ID:       "auth-claude-inactive-disconnect-replay",
+		Provider: "claude",
+		Status:   coreauth.StatusActive,
+	}
+	for _, auth := range []*coreauth.Auth{codexAuth, claudeAuth} {
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatalf("Register auth %s: %v", auth.ID, err)
+		}
+	}
+	registry.GetGlobalRegistry().RegisterClient(codexAuth.ID, codexAuth.Provider, []*registry.ModelInfo{{ID: sourceModel}})
+	registry.GetGlobalRegistry().RegisterClient(claudeAuth.ID, claudeAuth.Provider, []*registry.ModelInfo{{ID: targetModel}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(codexAuth.ID)
+		registry.GetGlobalRegistry().UnregisterClient(claudeAuth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	base.SetModelRouterHost(&websocketProviderRouteHost{})
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	var routeReleaseOnce sync.Once
+	releaseRoute := func() {
+		routeReleaseOnce.Do(func() {
+			routeRelease <- struct{}{}
+		})
+	}
+	defer releaseRoute()
+
+	var sessionID string
+	select {
+	case sessionID = <-codexExecutor.subscribed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Codex disconnect subscription")
+	}
+
+	firstRequest := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1"}]}`, sourceModel)
+	sendResponsesWebsocketTestRequest(t, conn, firstRequest)
+
+	routedRequest := fmt.Sprintf(`{"type":"response.create","model":%q,"route_to_claude":true,"input":[{"type":"message","id":"msg-routed"}]}`, sourceModel)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(routedRequest)); errWrite != nil {
+		t.Fatalf("write routed websocket request: %v", errWrite)
+	}
+	select {
+	case <-routeStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for routed provider")
+	}
+
+	disconnectReady := make(chan struct{}, 1)
+	disconnectRelease := make(chan struct{}, 1)
+	var disconnectReleaseOnce sync.Once
+	releaseDisconnect := func() {
+		disconnectReleaseOnce.Do(func() {
+			disconnectRelease <- struct{}{}
+		})
+	}
+	defer releaseDisconnect()
+	codexExecutor.DelayNextDisconnect(disconnectReady, disconnectRelease)
+	if delivered := codexExecutor.TriggerDisconnect(sessionID, errors.New("inactive Codex disconnect")); !delivered {
+		t.Fatal("Codex disconnect was not delivered")
+	}
+	select {
+	case <-disconnectReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for inactive Codex disconnect processing")
+	}
+
+	releaseRoute()
+	_, routedResponse, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("read routed websocket response: %v", errRead)
+	}
+	if got := ojson.GetBytes(routedResponse, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("routed response type = %q, want %q: %s", got, wsEventTypeCompleted, routedResponse)
+	}
+	releaseDisconnect()
+
+	resumeRequest := `{"type":"response.create","previous_response_id":"resp-upstream","input":[{"type":"message","id":"msg-2"}]}`
+	sendResponsesWebsocketTestRequest(t, conn, resumeRequest)
+
+	payloads := codexExecutor.Payloads()
+	if len(payloads) != 2 {
+		t.Fatalf("Codex payload count = %d, want 2", len(payloads))
+	}
+	replayed := payloads[1]
+	if ojson.GetBytes(replayed, "previous_response_id").Exists() {
+		t.Fatalf("inactive disconnect replay retained previous_response_id: %s", replayed)
+	}
+	inputRaw := ojson.GetBytes(replayed, "input").Raw
+	for _, id := range []string{"msg-1", "out-upstream", "msg-2"} {
+		if !strings.Contains(inputRaw, fmt.Sprintf(`"id":"%s"`, id)) {
+			t.Fatalf("inactive disconnect replay input missing %s: %s", id, replayed)
+		}
 	}
 }
 
@@ -3478,7 +4778,7 @@ func TestResponsesWebsocketCodexWebsocketPassthroughPassesCompactedRequestWithou
 		t.Fatalf("read first websocket response: %v", errRead)
 	}
 
-	compactedRequest := []byte(`{"type":"response.create","input":[{"type":"compaction_summary","summary":"compressed history"},{"type":"message","role":"user","content":"after compaction"}]}`)
+	compactedRequest := []byte(`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"compaction_summary","summary":"compressed history"},{"type":"message","role":"user","content":"after compaction"}]}`)
 	if errWrite := conn.WriteMessage(websocket.TextMessage, compactedRequest); errWrite != nil {
 		t.Fatalf("write compacted websocket message: %v", errWrite)
 	}
@@ -3502,7 +4802,10 @@ func TestResponsesWebsocketCodexWebsocketPassthroughPassesCompactedRequestWithou
 	if got := ojson.GetBytesNoCopy(payloads[1], "input").Raw; got != ojson.GetBytesNoCopy(compactedRequest, "input").Raw {
 		t.Fatalf("compacted passthrough input = %s, want %s", got, ojson.GetBytesNoCopy(compactedRequest, "input").Raw)
 	}
-	if got := ojson.GetBytesNoCopy(payloads[1], "model").String(); got != "test-model" {
+	if ojson.GetBytes(payloads[1], "previous_response_id").Exists() {
+		t.Fatalf("compacted passthrough previous_response_id leaked: %s", payloads[1])
+	}
+	if got := ojson.GetBytes(payloads[1], "model").String(); got != "test-model" {
 		t.Fatalf("compacted passthrough model = %s, want test-model", got)
 	}
 	if bytes.Contains(payloads[1], []byte(`"content":"first"`)) || bytes.Contains(payloads[1], []byte(`"id":"out-1"`)) {
@@ -3511,6 +4814,84 @@ func TestResponsesWebsocketCodexWebsocketPassthroughPassesCompactedRequestWithou
 	authIDs := executor.AuthIDs()
 	if len(authIDs) != 2 || authIDs[0] != "auth-ws" || authIDs[1] != "auth-ws" {
 		t.Fatalf("passthrough auth IDs = %v, want [auth-ws auth-ws]", authIDs)
+	}
+}
+
+func TestResponsesWebsocketCodexWebsocketPassthroughDoesNotRepairRawRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	executor := &websocketDirectCaptureExecutor{done: make(chan struct{})}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{
+		ID:         "auth-ws-raw",
+		Provider:   "codex",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"websockets": "true"},
+	}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("Register auth: %v", err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	firstRequest := []byte(`{"type":"response.create","model":"test-model","input":[{"type":"message","role":"user","content":"first"}]}`)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, firstRequest); errWrite != nil {
+		t.Fatalf("write first websocket message: %v", errWrite)
+	}
+	if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		t.Fatalf("read first websocket response: %v", errRead)
+	}
+
+	rawRequest := []byte(`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"function_call_output","call_id":"missing-call","id":"orphan-output","output":"raw output"}]}`)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, rawRequest); errWrite != nil {
+		t.Fatalf("write raw websocket message: %v", errWrite)
+	}
+	if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		t.Fatalf("read raw websocket response: %v", errRead)
+	}
+
+	select {
+	case <-executor.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for websocket passthrough")
+	}
+
+	payloads := executor.Payloads()
+	if len(payloads) != 2 {
+		t.Fatalf("passthrough payload count = %d, want 2", len(payloads))
+	}
+	secondPayload := payloads[1]
+	if got := ojson.GetBytes(secondPayload, "previous_response_id").String(); got != "resp-1" {
+		t.Fatalf("raw passthrough previous_response_id = %s, want resp-1: %s", got, secondPayload)
+	}
+	input := ojson.GetBytes(secondPayload, "input").Array()
+	if len(input) != 1 {
+		t.Fatalf("raw passthrough input len = %d, want 1: %s", len(input), secondPayload)
+	}
+	if got := input[0].Get("id").String(); got != "orphan-output" {
+		t.Fatalf("raw passthrough input id = %s, want orphan-output: %s", got, secondPayload)
+	}
+	authIDs := executor.AuthIDs()
+	if len(authIDs) != 2 || authIDs[0] != "auth-ws-raw" || authIDs[1] != "auth-ws-raw" {
+		t.Fatalf("passthrough auth IDs = %v, want [auth-ws-raw auth-ws-raw]", authIDs)
 	}
 }
 
@@ -3596,6 +4977,85 @@ func TestResponsesWebsocketXAIWebsocketPassthroughKeepsNativeIncrementalRequest(
 	}
 	if got := executor.RequiredUpstreamWebsocketFlags(); len(got) != 2 || got[0] || !got[1] {
 		t.Fatalf("required upstream websocket flags = %v, want [false true]", got)
+	}
+}
+
+func TestResponsesWebsocketProviderRouteRejectsUnsupportedCompactionReplay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const sourceModel = "codex-provider-route-source"
+	const targetModel = "claude-provider-route-target"
+	codexExecutor := &websocketDirectCaptureExecutor{provider: "codex"}
+	claudeExecutor := &websocketDirectCaptureExecutor{provider: "claude"}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(codexExecutor)
+	manager.RegisterExecutor(claudeExecutor)
+	codexAuth := &coreauth.Auth{
+		ID:         "auth-codex-provider-route",
+		Provider:   "codex",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"websockets": "true"},
+	}
+	claudeAuth := &coreauth.Auth{
+		ID:       "auth-claude-provider-route",
+		Provider: "claude",
+		Status:   coreauth.StatusActive,
+	}
+	for _, auth := range []*coreauth.Auth{codexAuth, claudeAuth} {
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatalf("Register auth %s: %v", auth.ID, err)
+		}
+	}
+	registry.GetGlobalRegistry().RegisterClient(codexAuth.ID, codexAuth.Provider, []*registry.ModelInfo{{ID: sourceModel}})
+	registry.GetGlobalRegistry().RegisterClient(claudeAuth.ID, claudeAuth.Provider, []*registry.ModelInfo{{ID: targetModel}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(codexAuth.ID)
+		registry.GetGlobalRegistry().UnregisterClient(claudeAuth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	base.SetModelRouterHost(&websocketProviderRouteHost{})
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	firstRequest := []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1"}]}`, sourceModel))
+	if errWrite := conn.WriteMessage(websocket.TextMessage, firstRequest); errWrite != nil {
+		t.Fatalf("write first websocket message: %v", errWrite)
+	}
+	if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		t.Fatalf("read first websocket response: %v", errRead)
+	}
+
+	routedRequest := []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-1","route_to_claude":true,"input":[{"type":"context_compaction","encrypted_content":"summary"},{"type":"message","id":"msg-routed"}]}`, sourceModel))
+	if errWrite := conn.WriteMessage(websocket.TextMessage, routedRequest); errWrite != nil {
+		t.Fatalf("write routed websocket message: %v", errWrite)
+	}
+	_, response, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("read routed websocket response: %v", errRead)
+	}
+	if got := ojson.GetBytes(response, "type").String(); got != wsEventTypeError {
+		t.Fatalf("routed response type = %q, want %q: %s", got, wsEventTypeError, response)
+	}
+	if !strings.Contains(ojson.GetBytes(response, "error.message").String(), "does not support compacted transcript replay") {
+		t.Fatalf("routed compact error = %s", response)
+	}
+	if got := len(codexExecutor.Payloads()); got != 1 {
+		t.Fatalf("codex payload count = %d, want 1", got)
+	}
+	claudePayloads := claudeExecutor.Payloads()
+	if len(claudePayloads) != 0 {
+		t.Fatalf("Claude received unsupported compact replay: %s", claudePayloads[0])
 	}
 }
 
@@ -3689,10 +5149,156 @@ func TestResponsesWebsocketFullRequestCanRouteFromNativeWebsocketToBuiltInProvid
 	}
 }
 
+func TestResponsesWebsocketProviderRouteDoesNotInheritHTTPFallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const sourceModel = "codex-provider-route-http-fallback-source"
+	const targetModel = "xai-provider-route-target"
+	codexExecutor := &websocketDirectCaptureExecutor{
+		provider:            "codex",
+		failWebsocketStatus: http.StatusUpgradeRequired,
+	}
+	xaiExecutor := &websocketDirectCaptureExecutor{provider: "xai"}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(codexExecutor)
+	manager.RegisterExecutor(xaiExecutor)
+	codexAuth := &coreauth.Auth{
+		ID:         "auth-codex-provider-route-http-fallback",
+		Provider:   "codex",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"websockets": "true"},
+	}
+	xaiAuth := &coreauth.Auth{
+		ID:         "auth-xai-provider-route-http-fallback",
+		Provider:   "xai",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"websockets": "true"},
+	}
+	for _, auth := range []*coreauth.Auth{codexAuth, xaiAuth} {
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatalf("Register auth %s: %v", auth.ID, err)
+		}
+	}
+	registry.GetGlobalRegistry().RegisterClient(codexAuth.ID, codexAuth.Provider, []*registry.ModelInfo{{ID: sourceModel}})
+	registry.GetGlobalRegistry().RegisterClient(xaiAuth.ID, xaiAuth.Provider, []*registry.ModelInfo{{ID: targetModel}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(codexAuth.ID)
+		registry.GetGlobalRegistry().UnregisterClient(xaiAuth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	base.SetModelRouterHost(&websocketProviderRouteHost{})
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	requests := []string{
+		fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-codex"}]}`, sourceModel),
+		fmt.Sprintf(`{"type":"response.create","model":%q,"route_to_xai":true,"input":[{"type":"message","id":"msg-xai"}]}`, sourceModel),
+	}
+	for i, request := range requests {
+		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
+			t.Fatalf("write request %d: %v", i+1, errWrite)
+		}
+		_, response, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Fatalf("read response %d: %v", i+1, errRead)
+		}
+		if got := ojson.GetBytes(response, "type").String(); got != wsEventTypeCompleted {
+			t.Fatalf("response %d type = %q, want %q: %s", i+1, got, wsEventTypeCompleted, response)
+		}
+	}
+
+	if got := codexExecutor.DownstreamWebsocketFlags(); len(got) != 2 || !got[0] || got[1] {
+		t.Fatalf("Codex downstream websocket flags = %v, want [true false]", got)
+	}
+	if got := xaiExecutor.DownstreamWebsocketFlags(); len(got) != 1 || !got[0] {
+		t.Fatalf("routed xAI downstream websocket flags = %v, want [true]", got)
+	}
+}
+
+func TestResponsesWebsocketFullRequestRouteToCodexPreservesCompaction(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const sourceModel = "claude-provider-route-source"
+	const targetModel = "codex-provider-route-target"
+	claudeExecutor := &websocketDirectCaptureExecutor{provider: "claude"}
+	codexExecutor := &websocketDirectCaptureExecutor{provider: "codex"}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(claudeExecutor)
+	manager.RegisterExecutor(codexExecutor)
+	claudeAuth := &coreauth.Auth{ID: "auth-claude-route-to-codex", Provider: "claude", Status: coreauth.StatusActive}
+	codexAuth := &coreauth.Auth{ID: "auth-codex-route-target", Provider: "codex", Status: coreauth.StatusActive}
+	for _, auth := range []*coreauth.Auth{claudeAuth, codexAuth} {
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatalf("Register auth %s: %v", auth.ID, err)
+		}
+	}
+	registry.GetGlobalRegistry().RegisterClient(claudeAuth.ID, claudeAuth.Provider, []*registry.ModelInfo{{ID: sourceModel}})
+	registry.GetGlobalRegistry().RegisterClient(codexAuth.ID, codexAuth.Provider, []*registry.ModelInfo{{ID: targetModel}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(claudeAuth.ID)
+		registry.GetGlobalRegistry().UnregisterClient(codexAuth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	base.SetModelRouterHost(&websocketProviderRouteHost{})
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	request := []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-stale","route_to_codex":true,"input":[{"type":"context_compaction","encrypted_content":"summary"},{"type":"message","id":"msg-routed"}]}`, sourceModel))
+	if errWrite := conn.WriteMessage(websocket.TextMessage, request); errWrite != nil {
+		t.Fatalf("write websocket request: %v", errWrite)
+	}
+	_, response, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("read websocket response: %v", errRead)
+	}
+	if got := ojson.GetBytes(response, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("response type = %q, want %q: %s", got, wsEventTypeCompleted, response)
+	}
+	if got := len(claudeExecutor.Payloads()); got != 0 {
+		t.Fatalf("claude payload count = %d, want 0", got)
+	}
+	codexPayloads := codexExecutor.Payloads()
+	if len(codexPayloads) != 1 {
+		t.Fatalf("codex payload count = %d, want 1", len(codexPayloads))
+	}
+	if got := codexExecutor.Models(); len(got) != 1 || got[0] != targetModel {
+		t.Fatalf("routed models = %v, want [%s]", got, targetModel)
+	}
+	if got := ojson.GetBytes(codexPayloads[0], "input.0.type").String(); got != "context_compaction" {
+		t.Fatalf("routed Codex input.0.type = %q, want context_compaction: %s", got, codexPayloads[0])
+	}
+	if ojson.GetBytes(codexPayloads[0], "previous_response_id").Exists() {
+		t.Fatalf("routed Codex replacement retained previous_response_id: %s", codexPayloads[0])
+	}
+}
+
 func TestResponsesWebsocketHidesProviderRouteAuthFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	const sourceModel = "codex-provider-route-failure-source"
+	const routedSourceModel = "codex-provider-route-failure-other-source"
 	const targetModel = "claude-provider-route-target"
 	codexExecutor := &websocketDirectCaptureExecutor{provider: "codex"}
 	claudeExecutor := &websocketDirectCaptureExecutor{provider: "claude", failStatus: http.StatusUnauthorized}
@@ -3700,16 +5306,19 @@ func TestResponsesWebsocketHidesProviderRouteAuthFailure(t *testing.T) {
 	manager.RegisterExecutor(codexExecutor)
 	manager.RegisterExecutor(claudeExecutor)
 	codexAuth := &coreauth.Auth{ID: "auth-codex-provider-route-failure", Provider: "codex", Status: coreauth.StatusActive, Attributes: map[string]string{"websockets": "true"}}
+	alternateCodexAuth := &coreauth.Auth{ID: "auth-codex-provider-route-failure-other", Provider: "codex", Status: coreauth.StatusActive, Attributes: map[string]string{"websockets": "true"}}
 	claudeAuth := &coreauth.Auth{ID: "auth-claude-provider-route-failure", Provider: "claude", Status: coreauth.StatusActive}
-	for _, auth := range []*coreauth.Auth{codexAuth, claudeAuth} {
+	for _, auth := range []*coreauth.Auth{codexAuth, alternateCodexAuth, claudeAuth} {
 		if _, err := manager.Register(context.Background(), auth); err != nil {
 			t.Fatalf("Register auth %s: %v", auth.ID, err)
 		}
 	}
 	registry.GetGlobalRegistry().RegisterClient(codexAuth.ID, codexAuth.Provider, []*registry.ModelInfo{{ID: sourceModel}})
+	registry.GetGlobalRegistry().RegisterClient(alternateCodexAuth.ID, alternateCodexAuth.Provider, []*registry.ModelInfo{{ID: routedSourceModel}})
 	registry.GetGlobalRegistry().RegisterClient(claudeAuth.ID, claudeAuth.Provider, []*registry.ModelInfo{{ID: targetModel}})
 	t.Cleanup(func() {
 		registry.GetGlobalRegistry().UnregisterClient(codexAuth.ID)
+		registry.GetGlobalRegistry().UnregisterClient(alternateCodexAuth.ID)
 		registry.GetGlobalRegistry().UnregisterClient(claudeAuth.ID)
 	})
 
@@ -4333,6 +5942,47 @@ func TestResponsesWebsocketSwitchesPinnedAuthAcrossProviders(t *testing.T) {
 	}
 }
 
+func TestResponsesWebsocketScopesUpstreamStateToProvider(t *testing.T) {
+	codexExecutor := &websocketGenerationDropExecutor{
+		websocketGenerationReplayExecutor: &websocketGenerationReplayExecutor{attempts: []websocketReplayAttempt{websocketReplaySuccess(1)}},
+	}
+	xaiExecutor := &websocketDirectCaptureExecutor{provider: "xai"}
+	conn, codexModel, xaiModel := newResponsesWebsocketProviderTestConn(
+		t,
+		codexExecutor,
+		xaiExecutor,
+		"provider-state-model",
+	)
+
+	sendResponsesWebsocketTestRequest(t, conn, fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-codex"}]}`, codexModel), "response.output_item.done")
+	sendResponsesWebsocketTestRequest(t, conn, fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-xai-1"}]}`, xaiModel))
+
+	codexExecutor.BumpGeneration()
+	sendResponsesWebsocketTestRequest(t, conn, fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-1","input":[{"type":"message","id":"msg-xai-2"}]}`, xaiModel))
+
+	xaiPayloads := xaiExecutor.Payloads()
+	if len(xaiPayloads) != 2 {
+		t.Fatalf("xAI payload count = %d, want 2", len(xaiPayloads))
+	}
+	if got := ojson.GetBytes(xaiPayloads[1], "previous_response_id").String(); got != "resp-1" {
+		t.Fatalf("xAI previous_response_id = %q, want resp-1; stale Codex generation forced replay: %s", got, xaiPayloads[1])
+	}
+	input := ojson.GetBytes(xaiPayloads[1], "input").Array()
+	if len(input) != 1 || input[0].Get("id").String() != "msg-xai-2" {
+		t.Fatalf("xAI incremental input was expanded by stale Codex generation: %s", xaiPayloads[1])
+	}
+
+	replacement := `[{"type":"message","role":"assistant","content":"summary"},{"type":"message","role":"user","content":"continue"}]`
+	sendResponsesWebsocketTestRequest(t, conn, fmt.Sprintf(`{"type":"response.create","model":%q,"input":%s}`, xaiModel, replacement))
+	xaiPayloads = xaiExecutor.Payloads()
+	if len(xaiPayloads) != 3 || !jsonRawValuesEqual(ojson.GetBytesNoCopy(xaiPayloads[2], "input").Raw, replacement) {
+		t.Fatalf("xAI payloads = %q, want the replacement transcript in the third request", xaiPayloads)
+	}
+	if got := codexExecutor.DropCalls(); got != 0 {
+		t.Fatalf("Codex upstream drop calls = %d, want 0 for xAI transcript replacement", got)
+	}
+}
+
 func TestResponsesWebsocketPinnedAuthMatchesModel(t *testing.T) {
 	handler := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil)))
 	modelA := "xai-pinned-auth-model-a"
@@ -4346,16 +5996,16 @@ func TestResponsesWebsocketPinnedAuthMatchesModel(t *testing.T) {
 		registry.GetGlobalRegistry().UnregisterClient(otherAuthID)
 	})
 
-	if !handler.responsesWebsocketPinnedAuthMatchesModel(auth, modelA, modelA, false) {
+	if !handler.responsesWebsocketPinnedAuthMatchesModel(context.Background(), auth, modelA, modelA, false) {
 		t.Fatal("expected registered auth to match its supported model")
 	}
-	if handler.responsesWebsocketPinnedAuthMatchesModel(auth, modelB, modelA, false) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(context.Background(), auth, modelB, modelA, false) {
 		t.Fatal("registered auth matched an unsupported model from the same provider")
 	}
 
 	disabledAuth := auth.Clone()
 	disabledAuth.Disabled = true
-	if handler.responsesWebsocketPinnedAuthMatchesModel(disabledAuth, modelA, modelA, false) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(context.Background(), disabledAuth, modelA, modelA, false) {
 		t.Fatal("disabled auth matched a model")
 	}
 
@@ -4363,20 +6013,45 @@ func TestResponsesWebsocketPinnedAuthMatchesModel(t *testing.T) {
 	cooldownAuth.ModelStates = map[string]*coreauth.ModelState{
 		modelA: {Unavailable: true, NextRetryAfter: time.Now().Add(time.Minute)},
 	}
-	if handler.responsesWebsocketPinnedAuthMatchesModel(cooldownAuth, modelA, modelA, false) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(context.Background(), cooldownAuth, modelA, modelA, false) {
 		t.Fatal("auth in model cooldown matched a model")
 	}
 
 	unregisteredAuth := &coreauth.Auth{ID: "unregistered-auth", Provider: "xai", Status: coreauth.StatusActive}
-	if handler.responsesWebsocketPinnedAuthMatchesModel(unregisteredAuth, modelA, modelA, false) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(context.Background(), unregisteredAuth, modelA, modelA, false) {
 		t.Fatal("unregistered ordinary auth matched a model")
 	}
-	if !handler.responsesWebsocketPinnedAuthMatchesModel(unregisteredAuth, modelA, modelA, true) {
+	if !handler.responsesWebsocketPinnedAuthMatchesModel(context.Background(), unregisteredAuth, modelA, modelA, true) {
 		t.Fatal("expected Home runtime auth to match its pinned model")
 	}
-	if handler.responsesWebsocketPinnedAuthMatchesModel(unregisteredAuth, modelB, modelA, true) {
+	if handler.responsesWebsocketPinnedAuthMatchesModel(context.Background(), unregisteredAuth, modelB, modelA, true) {
 		t.Fatal("Home runtime auth matched a different model")
 	}
+
+	homeAuth := &coreauth.Auth{ID: "home-runtime-auth", Provider: "codex", Status: coreauth.StatusActive}
+	const homeModel = "home-control-plane-only-model"
+	if !handler.responsesWebsocketPinnedAuthMatchesModel(context.Background(), homeAuth, homeModel, homeModel, true) {
+		t.Fatal("Home runtime auth did not match its control-plane model")
+	}
+	for _, provider := range []string{"copilot", "devin"} {
+		t.Run(provider+" published route", func(t *testing.T) {
+			alias := provider + "-pinned-published-alias"
+			source := provider + "-pinned-source"
+			auth := &coreauth.Auth{ID: provider + "-pinned-published", Provider: provider, Status: coreauth.StatusActive}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: alias, SourceModelID: source}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+			if !handler.responsesWebsocketPinnedAuthMatchesModel(t.Context(), auth, alias, alias, false) {
+				t.Fatal("expected published alias to resolve to its available source")
+			}
+			auth.ModelStates = map[string]*coreauth.ModelState{
+				source: {Unavailable: true, NextRetryAfter: time.Now().Add(time.Minute)},
+			}
+			if handler.responsesWebsocketPinnedAuthMatchesModel(t.Context(), auth, alias, alias, false) {
+				t.Fatal("published alias matched a source in cooldown")
+			}
+		})
+	}
+
 }
 
 func TestWebsocketUpstreamSupportsIncrementalInputForModel(t *testing.T) {
@@ -4397,8 +6072,12 @@ func TestWebsocketUpstreamSupportsIncrementalInputForModel(t *testing.T) {
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
-	if !h.websocketUpstreamSupportsIncrementalInputForModel("test-model") {
-		t.Fatalf("expected websocket-capable upstream for test-model")
+	auths, _ := h.responsesWebsocketAvailableAuthsForModel(context.Background(), "test-model")
+	if len(auths) != 1 {
+		t.Fatalf("available auth count = %d, want 1", len(auths))
+	}
+	if !responsesWebsocketAuthSupportsIncrementalInput(auths[0]) {
+		t.Fatal("selected auth must support incremental input")
 	}
 }
 
@@ -4420,8 +6099,12 @@ func TestWebsocketUpstreamSupportsIncrementalInputForXAI(t *testing.T) {
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
-	if !h.websocketUpstreamSupportsIncrementalInputForModel("xai-test-model") {
-		t.Fatalf("expected xai websocket upstream to support previous_response_id incremental input")
+	auths, _ := h.responsesWebsocketAvailableAuthsForModel(context.Background(), "xai-test-model")
+	if len(auths) != 1 {
+		t.Fatalf("available auth count = %d, want 1", len(auths))
+	}
+	if !responsesWebsocketAuthSupportsIncrementalInput(auths[0]) {
+		t.Fatal("selected auth must support incremental input")
 	}
 }
 
@@ -4447,7 +6130,7 @@ func TestResponsesWebsocketUsesUpstreamWebsocketPassthroughForXAI(t *testing.T) 
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
-	if !h.responsesWebsocketUsesUpstreamWebsocketPassthrough(modelName) {
+	if !h.responsesWebsocketUsesUpstreamWebsocketPassthrough(context.Background(), modelName) {
 		t.Fatalf("expected xai websocket upstream passthrough for %s", modelName)
 	}
 }
@@ -4469,12 +6152,103 @@ func TestWebsocketUpstreamSupportsCompactionReplayForModel(t *testing.T) {
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
-	if !h.websocketUpstreamSupportsCompactionReplayForModel("test-model") {
+	if !h.websocketUpstreamSupportsCompactionReplayForModel(context.Background(), "test-model", ojson.Result{}) {
 		t.Fatalf("expected codex upstream to support compaction replay")
 	}
 }
 
-func TestWebsocketUpstreamSupportsCompactionReplayForModelFalseWhenMixedBackends(t *testing.T) {
+func TestResponsesWebsocketCPACompactionReplay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, providers := range [][]string{
+		{"claude"}, {"kimi"}, {"meta"}, {"openai-compatibility"}, {"openai-compatible-custom"},
+		{"openai-compatibility", "openai-compatible-custom"},
+	} {
+		for _, routed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/provider_route_%t", strings.Join(providers, "+"), routed), func(t *testing.T) {
+				model := providers[0] + "-provider-route-target"
+				const capsule = "cpa-ag-compact-v1:saved-capsule"
+				manager := coreauth.NewManager(nil, nil, nil)
+				var executors []*websocketDirectCaptureExecutor
+				for _, provider := range providers {
+					executor := &websocketDirectCaptureExecutor{provider: provider}
+					executors = append(executors, executor)
+					manager.RegisterExecutor(executor)
+					auth := &coreauth.Auth{ID: provider + "-compact-reconnect", Provider: provider, Status: coreauth.StatusActive}
+					if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+						t.Fatal(errRegister)
+					}
+					registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+				}
+				base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+				base.SetModelRouterHost(&websocketProviderRouteHost{})
+				h := NewOpenAIResponsesAPIHandler(base)
+				router := gin.New()
+				router.GET("/v1/responses", h.ResponsesWebsocket)
+				server := httptest.NewServer(router)
+				defer server.Close()
+				conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+				if errDial != nil {
+					t.Fatal(errDial)
+				}
+				defer func() { _ = conn.Close() }()
+				request := fmt.Sprintf(`{"type":"response.create","model":%q,%q:%t,"input":[{"type":"compaction","encrypted_content":%q},{"type":"message","role":"user","content":"continue"}]}`, model, "route_to_"+providers[0], routed, capsule)
+				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
+					t.Fatal(errWrite)
+				}
+				_, response, errRead := readResponsesWebsocketTestMessage(t, conn)
+				if errRead != nil {
+					t.Fatal(errRead)
+				}
+				if ojson.GetBytes(response, "type").String() != "response.completed" {
+					t.Fatalf("replayed response = %s", response)
+				}
+				routeFields := fmt.Sprintf(`"model":%q,%q:%t`, model, "route_to_"+providers[0], routed)
+				parent := sendResponsesWebsocketTestPrewarm(t, conn, fmt.Sprintf(`{"type":"response.create",%s,"generate":false,"input":[{"type":"compaction","encrypted_content":%q}]}`, routeFields, capsule))
+				sendResponsesWebsocketTestRequest(t, conn, fmt.Sprintf(`{"type":"response.create",%s,"previous_response_id":%q,"input":[{"type":"message","role":"user","content":"continue"}]}`, routeFields, parent))
+				var payloads [][]byte
+				for _, executor := range executors {
+					payloads = append(payloads, executor.Payloads()...)
+				}
+				if len(payloads) != 2 {
+					t.Fatalf("replay payloads = %q", payloads)
+				}
+				for _, payload := range payloads {
+					if ojson.GetBytes(payload, "input.0.encrypted_content").String() != capsule || ojson.GetBytes(payload, "input.1.content").String() != "continue" {
+						t.Fatalf("replayed input = %s", payload)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestWebsocketUpstreamSupportsCompactionReplayForHomeRequiresPinnedAuth(t *testing.T) {
+	const modelName = "home-codex-compact-model"
+	const authID = "home-codex-compact-client"
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+	auth := &coreauth.Auth{ID: authID, Provider: "codex", Status: coreauth.StatusActive}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("Register auth: %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{
+		ID:      modelName,
+		Created: time.Now().Add(24 * time.Hour).Unix(),
+	}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(authID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	if h.websocketUpstreamSupportsCompactionReplayForModel(context.Background(), modelName, ojson.Result{}) {
+		t.Fatal("Home cold selection trusted the local model registry")
+	}
+}
+
+func TestWebsocketUpstreamCompactionReplayRequiresCapableBackends(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	auths := []*coreauth.Auth{
 		{ID: "auth-codex", Provider: "codex", Status: coreauth.StatusActive},
@@ -4494,9 +6268,46 @@ func TestWebsocketUpstreamSupportsCompactionReplayForModelFalseWhenMixedBackends
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
-	if h.websocketUpstreamSupportsCompactionReplayForModel("test-model") {
-		t.Fatalf("expected mixed backend model to disable compaction replay bypass")
+	foreignCapsule := ojson.Parse(`[{"type":"compaction","encrypted_content":"native-codex-capsule"}]`)
+	if h.websocketUpstreamSupportsCompactionReplayForModel(context.Background(), "test-model", foreignCapsule) {
+		t.Fatal("Claude must reject a native Codex capsule")
 	}
+	cpaCapsule := ojson.Parse(`[{"type":"compaction","encrypted_content":"cpa-ag-compact-v1:saved-capsule"}]`)
+	if !h.websocketUpstreamSupportsCompactionReplayForModel(context.Background(), "test-model", cpaCapsule) {
+		t.Fatal("Codex and Claude both support CPA capsules")
+	}
+}
+
+func TestNormalizeResponsesWebsocketPrewarmFollowupPreservesReplayRules(t *testing.T) {
+	warmup := []byte(`{"model":"prewarm-model","input":[{"type":"message","id":"warm-base","role":"developer","content":"base"}]}`)
+	supportsReplay := func(input ojson.Result) bool {
+		return responsesWebsocketProviderSupportsCompactionReplay("claude", input)
+	}
+	t.Run("backend compact capability", func(t *testing.T) {
+		capsuleWarmup := []byte(`{"model":"prewarm-model","input":[{"type":"compaction","encrypted_content":"cpa-ag-compact-v1:saved-capsule"}]}`)
+		followup := []byte(`{"type":"response.create","previous_response_id":"resp_prewarm_test","input":[{"type":"compaction","encrypted_content":"checkpoint"}]}`)
+		_, errMsg := normalizeResponsesWebsocketPrewarmFollowup(followup, capsuleWarmup, supportsReplay)
+		if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected unsupported compact replay error, got %#v", errMsg)
+		}
+	})
+	t.Run("trigger sent once", func(t *testing.T) {
+		followup := []byte(`{"type":"response.create","previous_response_id":"resp_prewarm_test","input":[{"type":"compaction_trigger"}]}`)
+		request, errMsg := normalizeResponsesWebsocketPrewarmFollowup(followup, warmup, supportsReplay)
+		if errMsg != nil {
+			t.Fatalf("normalize prewarm followup: %v", errMsg.Error)
+		}
+		if ojson.GetBytes(request, "input.#").Int() != 2 || ojson.GetBytes(request, "input.1.type").String() != "compaction_trigger" {
+			t.Fatalf("expected warmup prefix and current trigger upstream: %s", request)
+		}
+		snapshot := responsesWebsocketSnapshotWithoutCompactionTriggers(request)
+		if ojson.GetBytes(snapshot, "input.#").Int() != 1 || ojson.GetBytes(snapshot, "input.0.id").String() != "warm-base" {
+			t.Fatalf("expected canonical snapshot containing warmup prefix: %s", snapshot)
+		}
+		if ojson.GetBytes(request, "previous_response_id").Exists() || ojson.GetBytes(snapshot, "previous_response_id").Exists() {
+			t.Fatalf("expected full request and snapshot: request=%s snapshot=%s", request, snapshot)
+		}
+	})
 }
 
 func TestResponsesWebsocketPrewarmPreservesCompactedFollowup(t *testing.T) {
@@ -4554,15 +6365,7 @@ func TestResponsesWebsocketPrewarmPreservesCompactedFollowup(t *testing.T) {
 				return b
 			}
 			warmup := `{"type":"response.create","model":"prewarm-prefix-model","instructions":"legacy base","generate":false,"input":[{"type":"additional_tools","id":"warm-tools","role":"developer","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]},{"type":"message","id":"warm-base","role":"developer","content":"base instructions"}]}`
-			send(warmup)
-			created := read()
-			parent := ojson.GetBytesNoCopy(created, "response.id").String()
-			if !strings.HasPrefix(parent, "resp_prewarm_") {
-				t.Fatalf("expected synthetic warmup: %s", created)
-			}
-			if got := ojson.GetBytesNoCopy(read(), "type").String(); got != wsEventTypeCompleted {
-				t.Fatalf("warmup event=%s", got)
-			}
+			parent := sendResponsesWebsocketTestPrewarm(t, conn, warmup)
 			if executor.streamCalls != 0 {
 				t.Fatal("warmup reached upstream")
 			}
@@ -4613,11 +6416,7 @@ func TestResponsesWebsocketPrewarmPreservesCompactedFollowup(t *testing.T) {
 				if errReconnect != nil {
 					t.Fatal(errReconnect)
 				}
-				send(warmup)
-				newParent := ojson.GetBytesNoCopy(read(), "response.id").String()
-				if ojson.GetBytesNoCopy(read(), "type").String() != wsEventTypeCompleted {
-					t.Fatal("retry warmup failed")
-				}
+				newParent := sendResponsesWebsocketTestPrewarm(t, conn, warmup)
 				send(strings.ReplaceAll(followup, parent, newParent))
 				result = read()
 			}
@@ -4639,6 +6438,12 @@ func TestResponsesWebsocketPrewarmPreservesCompactedFollowup(t *testing.T) {
 					t.Fatalf("stale prefix inherited by replacement: %s", forwarded)
 				}
 				for i := range want {
+					if want[i].Get("name").String() == "automation_update" {
+						if input[i].Get("type").String() != "message" || input[i].Get("content.0.text").String() != "Tool output from automation_update:\ncurrent heartbeat" {
+							t.Fatalf("heartbeat context lost: %s", input[i].Raw)
+						}
+						continue
+					}
 					if input[i].Raw != want[i].Raw {
 						t.Fatalf("delta changed: got %s want %s", input[i].Raw, want[i].Raw)
 					}
@@ -4656,7 +6461,7 @@ func TestResponsesWebsocketPrewarmPreservesCompactedFollowup(t *testing.T) {
 					t.Fatal("real-response continuation failed")
 				}
 				last := executor.payloads[len(executor.payloads)-1]
-				if len(ojson.GetBytesNoCopy(last, `input.#(type=="additional_tools")#`).Array()) != 1 || ojson.GetBytesNoCopy(last, "input").Array()[len(ojson.GetBytesNoCopy(last, "input").Array())-1].Get("output").String() != "next heartbeat" {
+				if len(ojson.GetBytesNoCopy(last, `input.#(type=="additional_tools")#`).Array()) != 1 || ojson.GetBytesNoCopy(last, "input").Array()[len(ojson.GetBytesNoCopy(last, "input").Array())-1].Get("content.0.text").String() != "Tool output from automation_update:\nnext heartbeat" {
 					t.Fatalf("continuation lost or duplicated state: %s", last)
 				}
 			}
@@ -4699,12 +6504,30 @@ func TestResponsesWebsocketPrewarmHandledLocallyForSSEUpstream(t *testing.T) {
 		}
 	}()
 
+	for _, frame := range []string{
+		`{"type":"response.create","model":"test-model","generate":false,"instructions":"baseline","client_metadata":{"cpa_session_instructions":"start"}}`,
+		`{"type":"response.create","model":"test-model","generate":false,"instructions":"baseline","client_metadata":{"cpa_session_instructions":"reuse"}}`,
+		`{"type":"response.create","model":"test-model","generate":false,"input":"invalid"}`,
+	} {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := readResponsesWebsocketTestMessage(t, conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event := ojson.ParseBytes(payload)
+		if event.Get("type").String() != "error" || event.Get("status").Int() != http.StatusBadRequest {
+			t.Fatalf("local prewarm %s: expected 400, got %s", frame, payload)
+		}
+	}
+
 	errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"test-model","generate":false}`))
 	if errWrite != nil {
 		t.Fatalf("write prewarm websocket message: %v", errWrite)
 	}
 
-	_, createdPayload, errReadMessage := conn.ReadMessage()
+	_, createdPayload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
 	if errReadMessage != nil {
 		t.Fatalf("read prewarm created message: %v", errReadMessage)
 	}
@@ -4722,7 +6545,7 @@ func TestResponsesWebsocketPrewarmHandledLocallyForSSEUpstream(t *testing.T) {
 		t.Fatalf("stream calls after prewarm = %d, want 0", executor.streamCalls)
 	}
 
-	_, completedPayload, errReadMessage := conn.ReadMessage()
+	_, completedPayload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
 	if errReadMessage != nil {
 		t.Fatalf("read prewarm completed message: %v", errReadMessage)
 	}
@@ -4742,7 +6565,7 @@ func TestResponsesWebsocketPrewarmHandledLocallyForSSEUpstream(t *testing.T) {
 		t.Fatalf("write follow-up websocket message: %v", errWrite)
 	}
 
-	_, upstreamPayload, errReadMessage := conn.ReadMessage()
+	_, upstreamPayload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
 	if errReadMessage != nil {
 		t.Fatalf("read upstream completed message: %v", errReadMessage)
 	}
@@ -4795,7 +6618,8 @@ func TestResponsesWebsocketMidConnectionPrewarmHandledLocallyForSSEUpstream(t *t
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	sessionKey := t.Name()
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Session-Id": {sessionKey}})
 	if err != nil {
 		t.Fatalf("dial websocket: %v", err)
 	}
@@ -4821,6 +6645,15 @@ func TestResponsesWebsocketMidConnectionPrewarmHandledLocallyForSSEUpstream(t *t
 	}
 	if executor.streamCalls != 1 {
 		t.Fatalf("stream calls after frame 1 = %d, want 1", executor.streamCalls)
+	}
+	// Seed repair state from the old transcript before establishing the new root.
+	cache := retainResponsesWebsocketToolCache("", sessionKey)
+	defer cache.release()
+	oldCall := []byte(`{"input":[{"type":"function_call","call_id":"old-call","name":"old_tool","arguments":"{}"}]}`)
+	oldOutput := []byte(`{"input":[{"type":"function_call_output","call_id":"old-call","output":"old output"}]}`)
+	for _, input := range [][]byte{oldCall, oldOutput} {
+		_, turn := cache.prepareFallbackTurn(input, false)
+		turn.commit()
 	}
 
 	// Frame 2: mid-connection prewarm (generate: false, self-contained, no previous_response_id)
@@ -4877,6 +6710,11 @@ func TestResponsesWebsocketMidConnectionPrewarmHandledLocallyForSSEUpstream(t *t
 	}
 	if executor.streamCalls != 2 {
 		t.Fatalf("stream calls after frame 3 = %d, want 2", executor.streamCalls)
+	}
+	// The follow-up is processed after the prewarm transaction commits.
+	for _, input := range [][]byte{oldCall, oldOutput} {
+		repaired, _ := cache.prepareFallbackTurn(input, false)
+		assertJSONSemanticallyEqual(t, repaired, `{"input":[]}`)
 	}
 	if len(executor.payloads) != 2 {
 		t.Fatalf("captured upstream payloads = %d, want 2", len(executor.payloads))
@@ -5020,7 +6858,7 @@ func TestResponsesWebsocketMidConnectionIncrementalPrewarmHandledLocallyForSSEUp
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Session-Id": {t.Name()}})
 	if err != nil {
 		t.Fatalf("dial websocket: %v", err)
 	}
@@ -5031,100 +6869,45 @@ func TestResponsesWebsocketMidConnectionIncrementalPrewarmHandledLocallyForSSEUp
 		}
 	}()
 
-	// Frame 1: normal generation that completes upstream
-	errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-initial"}]}`))
-	if errWrite != nil {
-		t.Fatalf("write frame 1 websocket message: %v", errWrite)
+	incrementalPrewarm := func(parentID string) string {
+		t.Helper()
+		request := fmt.Sprintf(`{"type":"response.create","model":"test-model","previous_response_id":%q,"generate":false,"input":[{"type":"message","id":"msg-prewarm-incremental"}]}`, parentID)
+		return sendResponsesWebsocketTestPrewarm(t, conn, request)
 	}
 
-	_, frame1Payload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read frame 1 response: %v", errReadMessage)
-	}
-	if ojson.GetBytesNoCopy(frame1Payload, "type").String() != wsEventTypeCompleted {
-		t.Fatalf("frame 1 payload type = %s, want %s", ojson.GetBytesNoCopy(frame1Payload, "type").String(), wsEventTypeCompleted)
-	}
-	frame1ResponseID := ojson.GetBytesNoCopy(frame1Payload, "response.id").String()
+	first := sendResponsesWebsocketTestRequest(t, conn, `{"type":"response.create","model":"test-model","input":[
+		{"type":"message","id":"msg-initial","role":"user","content":"first task"},
+		{"type":"function_call","call_id":"prior-call","name":"prior_tool","arguments":"{}"},
+		{"type":"function_call_output","call_id":"prior-call","output":"first result"}]}`)
+	warmID := incrementalPrewarm(ojson.GetBytesNoCopy(first, "response.id").String())
 	if executor.streamCalls != 1 {
-		t.Fatalf("stream calls after frame 1 = %d, want 1", executor.streamCalls)
+		t.Fatalf("upstream calls after local prewarm = %d, want 1", executor.streamCalls)
 	}
 
-	// Frame 2: incremental mid-connection prewarm (generate: false, with previous_response_id)
-	frame2Msg := fmt.Sprintf(`{"type":"response.create","model":"test-model","previous_response_id":%q,"generate":false,"input":[{"type":"message","id":"msg-prewarm-incremental"}]}`, frame1ResponseID)
-	errWrite = conn.WriteMessage(websocket.TextMessage, []byte(frame2Msg))
-	if errWrite != nil {
-		t.Fatalf("write frame 2 incremental prewarm message: %v", errWrite)
-	}
-
-	_, createdPayload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read frame 2 created message: %v", errReadMessage)
-	}
-	if ojson.GetBytesNoCopy(createdPayload, "type").String() != "response.created" {
-		t.Fatalf("frame 2 created payload type = %s, want response.created (got: %s)", ojson.GetBytesNoCopy(createdPayload, "type").String(), createdPayload)
-	}
-	prewarmResponseID := ojson.GetBytesNoCopy(createdPayload, "response.id").String()
-	if prewarmResponseID == "" || !strings.HasPrefix(prewarmResponseID, "resp_prewarm_") {
-		t.Fatalf("frame 2 prewarm response id unexpected: %q", prewarmResponseID)
-	}
-	if executor.streamCalls != 1 {
-		t.Fatalf("stream calls after frame 2 prewarm = %d, want 1", executor.streamCalls)
-	}
-
-	_, completedPayload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read frame 2 completed message: %v", errReadMessage)
-	}
-	if ojson.GetBytesNoCopy(completedPayload, "type").String() != wsEventTypeCompleted {
-		t.Fatalf("frame 2 completed payload type = %s, want %s", ojson.GetBytesNoCopy(completedPayload, "type").String(), wsEventTypeCompleted)
-	}
-	if ojson.GetBytesNoCopy(completedPayload, "response.id").String() != prewarmResponseID {
-		t.Fatalf("frame 2 completed response id = %s, want %s", ojson.GetBytesNoCopy(completedPayload, "response.id").String(), prewarmResponseID)
-	}
-	if len(ojson.GetBytesNoCopy(completedPayload, "response.output").Array()) != 0 {
-		t.Fatalf("frame 2 prewarm output should be empty, got: %s", ojson.GetBytesNoCopy(completedPayload, "response.output").Raw)
-	}
-	if ojson.GetBytesNoCopy(completedPayload, "response.usage.total_tokens").Int() != 0 {
-		t.Fatalf("frame 2 prewarm total tokens = %d, want 0", ojson.GetBytesNoCopy(completedPayload, "response.usage.total_tokens").Int())
-	}
-
-	// Frame 3: follow-up referencing the prewarm response id
-	thirdRequest := fmt.Sprintf(`{"type":"response.create","previous_response_id":%q,"input":[{"type":"message","id":"msg-followup"}]}`, prewarmResponseID)
-	errWrite = conn.WriteMessage(websocket.TextMessage, []byte(thirdRequest))
-	if errWrite != nil {
-		t.Fatalf("write frame 3 follow-up message: %v", errWrite)
-	}
-
-	_, frame3Payload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read frame 3 response: %v", errReadMessage)
-	}
-	if ojson.GetBytesNoCopy(frame3Payload, "type").String() != wsEventTypeCompleted {
-		t.Fatalf("frame 3 payload type = %s, want %s", ojson.GetBytesNoCopy(frame3Payload, "type").String(), wsEventTypeCompleted)
-	}
-	if executor.streamCalls != 2 {
-		t.Fatalf("stream calls after frame 3 = %d, want 2", executor.streamCalls)
-	}
+	continued := sendResponsesWebsocketTestRequest(t, conn, fmt.Sprintf(`{"type":"response.create","previous_response_id":%q,"input":[{"type":"message","id":"msg-followup"}]}`, warmID))
 	if len(executor.payloads) != 2 {
-		t.Fatalf("captured upstream payloads = %d, want 2", len(executor.payloads))
+		t.Fatalf("upstream calls after continuation = %d, want 2", len(executor.payloads))
 	}
-	forwarded := executor.payloads[1]
-	inputItems := ojson.GetBytesNoCopy(forwarded, "input").Array()
-	hasInitial := false
-	hasIncremental := false
-	hasFollowup := false
-	for _, item := range inputItems {
-		switch item.Get("id").String() {
-		case "msg-initial":
-			hasInitial = true
-		case "msg-prewarm-incremental":
-			hasIncremental = true
-		case "msg-followup":
-			hasFollowup = true
+	continuedInput := ojson.GetBytesNoCopy(executor.payloads[1], "input")
+	for _, id := range []string{"msg-initial", "msg-prewarm-incremental", "msg-followup"} {
+		if !continuedInput.Get(fmt.Sprintf(`#(id=="%s")`, id)).Exists() {
+			t.Fatalf("continuation is missing %q: %s", id, continuedInput.Raw)
 		}
 	}
-	if !hasInitial || !hasIncremental || !hasFollowup {
-		t.Fatalf("forwarded input missing chained items: %s", forwarded)
+
+	// Omit the synthetic parent to start a separate transcript on the same socket.
+	incrementalPrewarm(ojson.GetBytesNoCopy(continued, "response.id").String())
+	root := sendResponsesWebsocketTestRequest(t, conn, `{"type":"response.create","input":[{"type":"message","id":"new-root","role":"user","content":"second task"}]}`)
+	sendResponsesWebsocketTestRequest(t, conn, fmt.Sprintf(`{"type":"response.create","previous_response_id":%q,"input":[{"type":"function_call_output","call_id":"prior-call","output":"late result"},{"type":"message","id":"new-followup","role":"user","content":"continue"}]}`, ojson.GetBytesNoCopy(root, "response.id").String()))
+	if len(executor.payloads) != 4 {
+		t.Fatalf("upstream calls after the new transcript = %d, want 4", len(executor.payloads))
+	}
+	input := ojson.GetBytesNoCopy(executor.payloads[3], "input")
+	if !input.Get(`#(id=="new-root")`).Exists() || !input.Get(`#(id=="new-followup")`).Exists() {
+		t.Fatalf("missing current transcript: %s", input.Raw)
+	}
+	if input.Get(`#(call_id=="prior-call")`).Exists() {
+		t.Fatalf("new transcript restored a tool call from the previous transcript: %s", input.Raw)
 	}
 }
 
@@ -5209,7 +6992,7 @@ func TestResponsesWebsocketUsesObservedCompactionResponseForReplay(t *testing.T)
 		wantIDs    []string
 	}{
 		{name: "same model", wantIDs: []string{"cmp-1", "new-user"}},
-		{name: "changed model", thirdModel: `,"model":"other-model"`, wantIDs: []string{"old-user", "old-assistant", "cmp-1", "new-user"}},
+		{name: "changed model", thirdModel: `,"model":"other-model"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			executor := &websocketCaptureExecutor{responses: [][]byte{
@@ -5247,8 +7030,21 @@ func TestResponsesWebsocketUsesObservedCompactionResponseForReplay(t *testing.T)
 				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
 					t.Fatalf("write websocket message %d: %v", index+1, errWrite)
 				}
-				if _, _, errRead := conn.ReadMessage(); errRead != nil {
+				_, response, errRead := conn.ReadMessage()
+				if errRead != nil {
 					t.Fatalf("read websocket message %d: %v", index+1, errRead)
+				}
+				if index == 2 && tc.thirdModel != "" {
+					if ojson.GetBytes(response, "type").String() != "error" || ojson.GetBytes(response, "status").Int() != http.StatusBadRequest {
+						t.Fatalf("compact replay rejection = %s, want 400 error", response)
+					}
+					if len(executor.payloads) != 2 {
+						t.Fatalf("upstream payloads = %d, want 2", len(executor.payloads))
+					}
+					return
+				}
+				if ojson.GetBytes(response, "type").String() != "response.completed" {
+					t.Fatalf("response %d = %s, want response.completed", index+1, response)
 				}
 			}
 
@@ -5309,27 +7105,19 @@ func TestResponsesWebsocketRetainsObservedCompactionAcrossSubsequentTurns(t *tes
 	}
 	defer conn.Close()
 
-	// 1. Initial turn
-	// 2. Compaction trigger
-	// 3. First replacement input (observed compaction output in response 2)
-	// 4. Second replacement turn carrying compaction transcript (response 3 was a normal assistant message)
-	requests := []string{
+	for _, request := range []string{
 		`{"type":"response.create","model":"test-model","input":[{"type":"message","role":"user","id":"old-user"}]}`,
 		`{"type":"response.create","input":[{"type":"compaction_trigger"}]}`,
 		`{"type":"response.create","input":[{"type":"compaction","id":"cmp-1","encrypted_content":"opaque"},{"type":"message","role":"user","id":"turn-3-user"}]}`,
-		`{"type":"response.create","input":[{"type":"compaction","id":"cmp-1","encrypted_content":"opaque"},{"type":"message","role":"user","id":"turn-4-user"}]}`,
-	}
-	for index, request := range requests {
-		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
-			t.Fatalf("write websocket message %d: %v", index+1, errWrite)
-		}
-		if _, _, errRead := conn.ReadMessage(); errRead != nil {
-			t.Fatalf("read websocket message %d: %v", index+1, errRead)
-		}
+	} {
+		sendResponsesWebsocketTestRequest(t, conn, request)
 	}
 
-	// Turn 4 must still bypass stale merge and keep exactly cmp-1 and turn-4-user,
-	// without old-user or old-assistant reappearing even after turn 3's normal assistant output.
+	// The client warms the next turn with its checkpoint and sends only the user delta afterward.
+	warmup := `{"type":"response.create","generate":false,"input":[{"type":"compaction","id":"cmp-1","encrypted_content":"opaque"}]}`
+	parent := sendResponsesWebsocketTestPrewarm(t, conn, warmup)
+	sendResponsesWebsocketTestRequest(t, conn, fmt.Sprintf(`{"type":"response.create","previous_response_id":%q,"input":[{"type":"message","role":"user","id":"turn-4-user"}]}`, parent))
+
 	inputTurn4 := ojson.GetBytesNoCopy(executor.payloads[3], "input").Array()
 	wantIDsTurn4 := []string{"cmp-1", "turn-4-user"}
 	if len(inputTurn4) != len(wantIDsTurn4) {
@@ -5509,27 +7297,23 @@ func TestResponsesWebsocketPluginSwitchDoesNotInheritObservedCompaction(t *testi
 		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
 			t.Fatalf("write websocket message %d: %v", index+1, errWrite)
 		}
-		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		_, response, errRead := conn.ReadMessage()
+		if errRead != nil {
 			t.Fatalf("read websocket message %d: %v", index+1, errRead)
+		}
+		if index == len(requests)-1 {
+			if ojson.GetBytes(response, "type").String() != "error" || ojson.GetBytes(response, "status").Int() != http.StatusBadRequest {
+				t.Fatalf("compact replay rejection = %s, want 400 error", response)
+			}
+		} else if ojson.GetBytes(response, "type").String() != "response.completed" {
+			t.Fatalf("response %d = %s, want response.completed", index+1, response)
 		}
 	}
 
 	pluginHost.mu.Lock()
 	defer pluginHost.mu.Unlock()
-	if len(pluginHost.payloads) < 2 {
-		t.Fatalf("expected 2 payloads, got %d", len(pluginHost.payloads))
-	}
-	secondPayload := pluginHost.payloads[1]
-	input := ojson.GetBytesNoCopy(secondPayload, "input").Array()
-	// Target changed, so bypass is disabled and history is merged: old-user, cmp-a (from lastResponseOutput), new-user
-	wantIDs := []string{"old-user", "cmp-a", "new-user"}
-	if len(input) != len(wantIDs) {
-		t.Fatalf("switched plugin input len = %d, want %d (merged fallback): %s", len(input), len(wantIDs), secondPayload)
-	}
-	for index, wantID := range wantIDs {
-		if gotID := input[index].Get("id").String(); gotID != wantID {
-			t.Fatalf("switched plugin input[%d] id = %q, want %q: %s", index, gotID, wantID, secondPayload)
-		}
+	if len(pluginHost.payloads) != 1 {
+		t.Fatalf("plugin payloads = %d, want 1", len(pluginHost.payloads))
 	}
 }
 
@@ -5876,28 +7660,23 @@ func TestResponsesWebsocketProviderRouteSwitchDoesNotInheritCompaction(t *testin
 		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
 			t.Fatalf("write websocket message %d: %v", index+1, errWrite)
 		}
-		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		_, response, errRead := conn.ReadMessage()
+		if errRead != nil {
 			t.Fatalf("read websocket message %d: %v", index+1, errRead)
 		}
-	}
-
-	if len(executorB.payloads) < 1 {
-		t.Fatalf("expected at least 1 payload on executor B, got %d", len(executorB.payloads))
-	}
-	payloadB := executorB.payloads[0]
-	inputB := ojson.GetBytesNoCopy(payloadB, "input").Array()
-	// Target changed, so bypass is disabled and history is merged: old-user, cmp-a-1 (from lastResponseOutput), new-user
-	wantIDs := []string{"old-user", "cmp-a-1", "new-user"}
-	if len(inputB) != len(wantIDs) {
-		t.Fatalf("switched provider input len = %d, want %d (merged fallback): %s", len(inputB), len(wantIDs), payloadB)
-	}
-	for index, wantID := range wantIDs {
-		if gotID := inputB[index].Get("id").String(); gotID != wantID {
-			t.Fatalf("switched provider input[%d] id = %q, want %q: %s", index, gotID, wantID, payloadB)
+		if index == len(requests)-1 {
+			if ojson.GetBytes(response, "type").String() != "error" || ojson.GetBytes(response, "status").Int() != http.StatusBadRequest {
+				t.Fatalf("compact replay rejection = %s, want 400 error", response)
+			}
+		} else if ojson.GetBytes(response, "type").String() != "response.completed" {
+			t.Fatalf("response %d = %s, want response.completed", index+1, response)
 		}
 	}
-}
 
+	if len(executorB.payloads) != 0 {
+		t.Fatalf("switched provider payloads = %d, want 0", len(executorB.payloads))
+	}
+}
 func TestResponsesWebsocketProviderRouteSwitchBackDoesNotInheritStaleCompaction(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -5953,7 +7732,7 @@ func TestResponsesWebsocketProviderRouteSwitchBackDoesNotInheritStaleCompaction(
 
 	// 1. prov-a produces compaction cmp-a-1
 	// 2. prov-b executes normal response resp-b-out (invalidating prov-a's compaction)
-	// 3. Switch back to prov-a with compact replay; because state was cleared on turn 2, stale merge must occur!
+	// 3. Switch back to prov-a with compact replay; the capability was cleared on turn 2, so compact replay is rejected.
 	requests := []string{
 		`{"type":"response.create","model":"` + model + `","route_provider":"prov-a","route_target_model":"target-model-a","input":[{"type":"message","role":"user","id":"turn-1-user"}]}`,
 		`{"type":"response.create","route_provider":"prov-b","route_target_model":"target-model-b","input":[{"type":"message","role":"user","id":"turn-2-user"}]}`,
@@ -5963,22 +7742,23 @@ func TestResponsesWebsocketProviderRouteSwitchBackDoesNotInheritStaleCompaction(
 		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
 			t.Fatalf("write websocket message %d: %v", index+1, errWrite)
 		}
-		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		_, response, errRead := conn.ReadMessage()
+		if errRead != nil {
 			t.Fatalf("read websocket message %d: %v", index+1, errRead)
+		}
+		if index == len(requests)-1 {
+			if ojson.GetBytes(response, "type").String() != "error" || ojson.GetBytes(response, "status").Int() != http.StatusBadRequest {
+				t.Fatalf("compact replay rejection = %s, want 400 error", response)
+			}
+		} else if ojson.GetBytes(response, "type").String() != "response.completed" {
+			t.Fatalf("response %d = %s, want response.completed", index+1, response)
 		}
 	}
 
-	if len(executorA.payloads) < 2 {
-		t.Fatalf("expected at least 2 payloads on executor A, got %d", len(executorA.payloads))
-	}
-	payloadA2 := executorA.payloads[1]
-	inputA2 := ojson.GetBytesNoCopy(payloadA2, "input").Array()
-	// Stale compaction was cleared during turn 2, so history was merged back in!
-	if len(inputA2) <= 2 {
-		t.Fatalf("expected merged fallback input on turn 3 switchback, got %d items: %s", len(inputA2), payloadA2)
+	if len(executorA.payloads) != 1 || len(executorB.payloads) != 1 {
+		t.Fatalf("provider payloads = %d/%d, want 1/1", len(executorA.payloads), len(executorB.payloads))
 	}
 }
-
 func TestResponsesWebsocketProviderRouteIgnoresResidualPinnedAuth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -6120,25 +7900,21 @@ func TestResponsesWebsocketPluginToProviderOverrideSwitch(t *testing.T) {
 		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
 			t.Fatalf("write websocket message %d: %v", index+1, errWrite)
 		}
-		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		_, response, errRead := conn.ReadMessage()
+		if errRead != nil {
 			t.Fatalf("read websocket message %d: %v", index+1, errRead)
+		}
+		if index == len(requests)-1 {
+			if ojson.GetBytes(response, "type").String() != "error" || ojson.GetBytes(response, "status").Int() != http.StatusBadRequest {
+				t.Fatalf("compact replay rejection = %s, want 400 error", response)
+			}
+		} else if ojson.GetBytes(response, "type").String() != "response.completed" {
+			t.Fatalf("response %d = %s, want response.completed", index+1, response)
 		}
 	}
 
-	if len(provExecutor.payloads) < 1 {
-		t.Fatalf("expected at least 1 payload on provider executor, got %d", len(provExecutor.payloads))
-	}
-	secondPayload := provExecutor.payloads[0]
-	input := ojson.GetBytesNoCopy(secondPayload, "input").Array()
-	// Target kind changed from plugin to provider, so bypass is disabled and history is merged: old-user, cmp-plugin-1, new-user
-	wantIDs := []string{"old-user", "cmp-plugin-1", "new-user"}
-	if len(input) != len(wantIDs) {
-		t.Fatalf("switched target kind input len = %d, want %d (merged fallback): %s", len(input), len(wantIDs), secondPayload)
-	}
-	for index, wantID := range wantIDs {
-		if gotID := input[index].Get("id").String(); gotID != wantID {
-			t.Fatalf("switched target kind input[%d] id = %q, want %q: %s", index, gotID, wantID, secondPayload)
-		}
+	if len(provExecutor.payloads) != 0 {
+		t.Fatalf("switched provider payloads = %d, want 0", len(provExecutor.payloads))
 	}
 }
 
@@ -6193,10 +7969,11 @@ func (h *websocketDynamicProviderRouteHost) RouteModel(_ context.Context, req pl
 	}, true
 }
 
-func TestResponsesWebsocketDoesNotInjectPreviousResponseIDWhenPendingToolOutputMissing(t *testing.T) {
+func TestResponsesWebsocketFullCreateReplacementSkipsToolRepairCache(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	executor := &websocketCompactionCaptureExecutor{}
+	sessionKey := t.Name()
+	executor := &websocketCaptureExecutor{}
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(executor)
 	auth := &coreauth.Auth{
@@ -6221,8 +7998,10 @@ func TestResponsesWebsocketDoesNotInjectPreviousResponseIDWhenPendingToolOutputM
 	server := httptest.NewServer(router)
 	defer server.Close()
 
+	wsHeaders := http.Header{}
+	wsHeaders.Set("X-Client-Request-Id", sessionKey)
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, wsHeaders)
 	if err != nil {
 		t.Fatalf("dial websocket: %v", err)
 	}
@@ -6232,40 +8011,627 @@ func TestResponsesWebsocketDoesNotInjectPreviousResponseIDWhenPendingToolOutputM
 		}
 	}()
 
-	requests := []string{
-		`{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-1"}]}`,
-		`{"type":"response.create","input":[{"type":"message","role":"user","id":"summary-1","content":"compacted summary"}]}`,
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-1"}]}`)); errWrite != nil {
+		t.Fatalf("write initial websocket message: %v", errWrite)
 	}
-	for i := range requests {
-		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(requests[i])); errWrite != nil {
-			t.Fatalf("write websocket message %d: %v", i+1, errWrite)
+	_, payload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read initial websocket message: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("initial payload type = %s, want %s: %s", got, wsEventTypeCompleted, payload)
+	}
+
+	cache := retainResponsesWebsocketToolCache("", sessionKey)
+	defer cache.release()
+	_, turn := cache.prepareFallbackTurn([]byte(`{"input":[{"type":"function_call_output","call_id":"call-1","id":"old-output","output":"stale"}]}`), false)
+	turn.commit()
+	replacement := []byte(`{
+		"type":"response.create",
+		"model":"test-model",
+		"input":[
+			{"type":"function_call","id":"fc-replacement","call_id":"call-1","name":"tool"},
+			{"type":"message","id":"msg-2","content":"new transcript"}
+		],
+		"tools":[],
+		"tool_choice":"auto",
+		"parallel_tool_calls":true,
+		"store":false,
+		"stream":true,
+		"include":[],
+		"client_metadata":{
+			"x-codex-installation-id":"install-1",
+			"x-codex-window-id":"thread-1:0"
 		}
-		_, payload, errReadMessage := conn.ReadMessage()
-		if errReadMessage != nil {
-			t.Fatalf("read websocket message %d: %v", i+1, errReadMessage)
+	}`)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, replacement); errWrite != nil {
+		t.Fatalf("write replacement websocket message: %v", errWrite)
+	}
+	_, payload, errReadMessage = readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read replacement websocket message: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("replacement payload type = %s, want %s: %s", got, wsEventTypeCompleted, payload)
+	}
+
+	if len(executor.payloads) != 2 {
+		t.Fatalf("upstream payload count = %d, want 2", len(executor.payloads))
+	}
+	forwarded := executor.payloads[1]
+	input := ojson.GetBytes(forwarded, "input").Array()
+	if len(input) != 2 {
+		t.Fatalf("replacement input len = %d, want 2 without cached tool output: %s", len(input), forwarded)
+	}
+	if strings.Contains(ojson.GetBytes(forwarded, "input").Raw, "old-output") {
+		t.Fatalf("replacement must not reuse stale tool repair cache: %s", forwarded)
+	}
+}
+
+const (
+	replayFirstRequest = `{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-1","role":"user","content":"first"}]}`
+	replayNextRequest  = `{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2","role":"user","content":"second"}]}`
+)
+
+func assertWebsocketReplay(t *testing.T, payload []byte, wantIDs ...string) {
+	t.Helper()
+	if ojson.GetBytesNoCopy(payload, "previous_response_id").Exists() {
+		t.Fatalf("replay retained a stale parent: %s", payload)
+	}
+	var ids []string
+	for _, item := range ojson.GetBytesNoCopy(payload, "input").Array() {
+		ids = append(ids, item.Get("id").String())
+	}
+	if !slices.Equal(ids, wantIDs) {
+		t.Fatalf("replayed input IDs = %q, want %q", ids, wantIDs)
+	}
+}
+
+func TestResponsesWebsocketReplaysTranscriptAfterUpstreamGenerationChange(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		incremental bool
+		wantIDs     []string
+	}{
+		{"initial response", false, []string{"msg-1", "out-1", "msg-2"}},
+		{"incremental response", true, []string{"msg-1", "out-1", "msg-2", "out-2", "msg-3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executor := &websocketGenerationReplayExecutor{attempts: []websocketReplayAttempt{
+				websocketReplaySuccess(1), websocketReplaySuccess(2), websocketReplaySuccess(3),
+			}}
+			conn := newResponsesWebsocketReplayTestConn(t, executor)
+			sendResponsesWebsocketTestRequest(t, conn, replayFirstRequest, "response.output_item.done")
+			next := replayNextRequest
+			wantAttempts := 2
+			if tc.incremental {
+				sendResponsesWebsocketTestRequest(t, conn, next, "response.output_item.done")
+				next = `{"type":"response.create","previous_response_id":"resp-2","input":[{"type":"message","id":"msg-3","role":"user","content":"third"}]}`
+				wantAttempts++
+			}
+
+			executor.BumpGeneration()
+			sendResponsesWebsocketTestRequest(t, conn, next, "response.output_item.done")
+			payloads := executor.Payloads()
+			if len(payloads) != wantAttempts {
+				t.Fatalf("upstream attempts = %d, want %d", len(payloads), wantAttempts)
+			}
+			if tc.incremental {
+				if got := ojson.GetBytesNoCopy(payloads[1], "previous_response_id").String(); got != "resp-1" {
+					t.Fatalf("incremental parent = %q, want resp-1", got)
+				}
+				assertJSONSemanticallyEqual(t, []byte(ojson.GetBytesNoCopy(payloads[1], "input").Raw), ojson.Get(replayNextRequest, "input").Raw)
+			}
+			assertWebsocketReplay(t, payloads[wantAttempts-1], tc.wantIDs...)
+		})
+	}
+}
+
+func websocketPreviousResponseError() coreexecutor.StreamChunk {
+	return coreexecutor.StreamChunk{Err: websocketPinnedFailoverStatusError{
+		status: http.StatusBadRequest,
+		msg:    `{"error":{"message":"expired parent","type":"invalid_request_error","code":"previous_response_not_found"}}`,
+	}}
+}
+
+func TestResponsesWebsocketRetriesPreviousResponseNotFoundWithTranscriptReplay(t *testing.T) {
+	executor := &websocketGenerationReplayExecutor{attempts: []websocketReplayAttempt{
+		websocketReplaySuccess(1),
+		{chunks: []coreexecutor.StreamChunk{websocketPreviousResponseError()}},
+		websocketReplaySuccess(3),
+	}}
+	conn := newResponsesWebsocketReplayTestConn(t, executor)
+	sendResponsesWebsocketTestRequest(t, conn, replayFirstRequest, "response.output_item.done")
+	sendResponsesWebsocketTestRequest(t, conn, replayNextRequest, "response.output_item.done")
+	payloads := executor.Payloads()
+	if len(payloads) != 3 || ojson.GetBytesNoCopy(payloads[1], "previous_response_id").String() != "resp-1" {
+		t.Fatalf("expected one delta followed by a single replay: %q", payloads)
+	}
+	assertWebsocketReplay(t, payloads[2], "msg-1", "out-1", "msg-2")
+}
+
+func expectReplaySocketClosed(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	_, frame, err := readResponsesWebsocketTestMessage(t, conn)
+	var closed *websocket.CloseError
+	if !errors.As(err, &closed) {
+		t.Fatalf("expected websocket closure, got frame %s and error %v", frame, err)
+	}
+}
+
+func TestResponsesWebsocketPreviousResponseErrorAfterOutputEndsTurn(t *testing.T) {
+	executor := &websocketGenerationReplayExecutor{attempts: []websocketReplayAttempt{
+		websocketReplaySuccess(1),
+		{chunks: []coreexecutor.StreamChunk{
+			{Payload: []byte(`{"type":"response.output_item.done","item":{"id":"out-partial","type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]},"output_index":0}`)},
+			websocketPreviousResponseError(),
+		}},
+	}}
+	conn := newResponsesWebsocketReplayTestConn(t, executor)
+	sendResponsesWebsocketTestRequest(t, conn, replayFirstRequest, "response.output_item.done")
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(replayNextRequest)); err != nil {
+		t.Fatal(err)
+	}
+	readResponsesWebsocketTestEvent(t, conn, "response.output_item.done")
+	readResponsesWebsocketTestEvent(t, conn, wsEventTypeError)
+	expectReplaySocketClosed(t, conn)
+	payloads := executor.Payloads()
+	if len(payloads) != 2 || ojson.GetBytesNoCopy(payloads[1], "previous_response_id").String() != "resp-1" {
+		t.Fatalf("expected only the initial request and a delta: %q", payloads)
+	}
+}
+
+func TestResponsesWebsocketRetriesUpstreamResetAfterTurnStateMetadata(t *testing.T) {
+	metadata := func(state string) []coreexecutor.StreamChunk {
+		return []coreexecutor.StreamChunk{
+			{Payload: []byte(fmt.Sprintf(`{"type":"response.metadata","headers":{"x-codex-turn-state":%q}}`, state))},
+			{Payload: []byte(`{"type":"codex.rate_limits","rate_limits":[]}`)},
 		}
-		if got := ojson.GetBytesNoCopy(payload, "type").String(); got != wsEventTypeCompleted {
-			t.Fatalf("message %d payload type = %s, want %s", i+1, got, wsEventTypeCompleted)
+	}
+	executor := &websocketGenerationReplayExecutor{attempts: []websocketReplayAttempt{
+		websocketReplaySuccess(1),
+		{chunks: append(metadata("stale-state"), coreexecutor.StreamChunk{Err: &coreexecutor.WebsocketTranscriptReplayError{Reason: "read_error"}})},
+		{chunks: append(metadata("fresh-state"), websocketReplaySuccess(3).chunks...)},
+	}}
+	conn := newResponsesWebsocketReplayTestConn(t, executor)
+	sendResponsesWebsocketTestRequest(t, conn, replayFirstRequest, "response.output_item.done")
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(replayNextRequest)); err != nil {
+		t.Fatal(err)
+	}
+	frame := readResponsesWebsocketTestEvent(t, conn, "response.metadata")
+	if got := ojson.GetBytesNoCopy(frame, "headers").Get(wsTurnStateHeader).String(); got != "fresh-state" {
+		t.Fatalf("replayed turn state = %q, want fresh-state", got)
+	}
+	readResponsesWebsocketTestEvent(t, conn, "codex.rate_limits")
+	readResponsesWebsocketTestEvent(t, conn, "response.output_item.done")
+	frame = readResponsesWebsocketTestEvent(t, conn, wsEventTypeCompleted)
+	if got := ojson.GetBytesNoCopy(frame, "response.id").String(); got != "resp-3" {
+		t.Fatalf("replayed response id = %q, want resp-3", got)
+	}
+	payloads := executor.Payloads()
+	if len(payloads) != 3 || ojson.GetBytesNoCopy(payloads[1], "previous_response_id").String() != "resp-1" {
+		t.Fatalf("expected one delta followed by a single replay: %q", payloads)
+	}
+	assertWebsocketReplay(t, payloads[2], "msg-1", "out-1", "msg-2")
+}
+
+func TestResponsesWebsocketRetriesUpstreamResetDuringForcedTranscriptReplay(t *testing.T) {
+	reset := websocketReplayAttempt{err: &coreexecutor.WebsocketTranscriptReplayError{Reason: "send_error"}}
+	for _, tc := range []struct {
+		name           string
+		attempts       []websocketReplayAttempt
+		wantCompletion bool
+	}{
+		{"recovery", []websocketReplayAttempt{websocketReplaySuccess(1), reset, websocketReplaySuccess(3)}, true},
+		{"exhaustion", []websocketReplayAttempt{websocketReplaySuccess(1), reset, reset, reset}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executor := &websocketGenerationReplayExecutor{attempts: tc.attempts}
+			conn := newResponsesWebsocketReplayTestConn(t, executor)
+			sendResponsesWebsocketTestRequest(t, conn, replayFirstRequest, "response.output_item.done")
+			executor.BumpGeneration()
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(replayNextRequest)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantCompletion {
+				readResponsesWebsocketTestEvent(t, conn, "response.output_item.done")
+				readResponsesWebsocketTestEvent(t, conn, wsEventTypeCompleted)
+			} else {
+				expectReplaySocketClosed(t, conn)
+			}
+			payloads := executor.Payloads()
+			if len(payloads) != len(tc.attempts) {
+				t.Fatalf("upstream attempts = %d, want %d", len(payloads), len(tc.attempts))
+			}
+			for _, replayed := range payloads[1:] {
+				assertWebsocketReplay(t, replayed, "msg-1", "out-1", "msg-2")
+			}
+		})
+	}
+}
+
+func TestResponsesWebsocketReplayUsesOnlyDeliveredItems(t *testing.T) {
+	for _, tc := range []struct {
+		name, terminal string
+	}{
+		{"completed", `{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"message","id":"snapshot","role":"assistant","content":[{"type":"output_text","text":"snapshot only"}]}]}}`},
+		{"interrupted", `{"type":"response.incomplete","response":{"id":"resp-1","status":"incomplete","incomplete_details":{"reason":"interrupted"},"output":[{"type":"message","id":"partial","status":"incomplete","role":"assistant","content":[{"type":"output_text","text":"unfinished"}]}]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executor := &websocketProviderCaptureExecutor{provider: "codex"}
+			executor.responses = [][]byte{
+				[]byte(tc.terminal),
+				[]byte(`{"type":"error","error":{"code":"previous_response_not_found","message":"expired"}}`),
+			}
+			conn := newResponsesWebsocketReplayTestConn(t, executor)
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(replayFirstRequest)); err != nil {
+				t.Fatal(err)
+			}
+			_, payload, err := readResponsesWebsocketTestMessage(t, conn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertJSONSemanticallyEqual(t, payload, tc.terminal)
+			sendResponsesWebsocketTestRequest(t, conn, replayNextRequest)
+			executor.mu.Lock()
+			defer executor.mu.Unlock()
+			if len(executor.payloads) != 3 {
+				t.Fatalf("received %d requests, want one retry", len(executor.payloads))
+			}
+			assertWebsocketReplay(t, executor.payloads[2], "msg-1", "msg-2")
+		})
+	}
+}
+
+func TestResponsesWebsocketRetriesRealCodexUpstreamReadResetWithTranscriptReplay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var upstreamMu sync.Mutex
+	upstreamPayloads := make([][]byte, 0, 3)
+	// Use the same envelope shape the executor accepts for GPT reasoning.
+	envelope := [1 + 8 + 16 + 16 + 32]byte{0x80}
+	encrypted := base64.RawURLEncoding.EncodeToString(envelope[:])
+	reasoning := `{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"` + encrypted + `"}`
+	const message = `{"type":"message","id":"out-1","role":"assistant","content":[{"type":"output_text","text":"first"}]}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade upstream websocket: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			_, payload, errRead := conn.ReadMessage()
+			if errRead != nil {
+				return
+			}
+			upstreamMu.Lock()
+			upstreamPayloads = append(upstreamPayloads, bytes.Clone(payload))
+			call := len(upstreamPayloads)
+			upstreamMu.Unlock()
+
+			switch call {
+			case 1:
+				for index, item := range []string{reasoning, message} {
+					event := fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, index, item)
+					if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(event)); errWrite != nil {
+						t.Errorf("write upstream item: %v", errWrite)
+						return
+					}
+				}
+				completed := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[` + message + `]}}`)
+				if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
+					t.Errorf("write initial upstream response: %v", errWrite)
+					return
+				}
+			case 2:
+				return
+			default:
+				completed := []byte(`{"type":"response.completed","response":{"id":"resp-replayed","output":[{"type":"message","id":"out-replayed","role":"assistant","content":[{"type":"output_text","text":"replayed"}]}]}}`)
+				if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
+					t.Errorf("write replayed upstream response: %v", errWrite)
+				}
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(codexexecutor.NewCodexAutoExecutor(&internalconfig.Config{
+		SDKConfig: internalconfig.SDKConfig{DisableImageGeneration: internalconfig.DisableImageGenerationAll},
+		Codex:     internalconfig.CodexConfig{StreamBootstrapBuffering: true},
+	}))
+	auth := &coreauth.Auth{
+		ID:       "auth-real-codex-ws-reset",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"api_key":    "sk-test",
+			"base_url":   upstream.URL,
+			"websockets": "true",
+		},
+	}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("Register auth: %v", err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "gpt-5-codex"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	defer downstream.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Originator": {"codex-tui"}})
+	if err != nil {
+		t.Fatalf("dial downstream websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-5-codex","input":[{"type":"message","id":"msg-1"}]}`)); errWrite != nil {
+		t.Fatalf("write initial downstream request: %v", errWrite)
+	}
+	for _, want := range []string{"response.output_item.done", "response.output_item.done", wsEventTypeCompleted} {
+		_, payload, errRead := readResponsesWebsocketTestMessage(t, conn)
+		if errRead != nil || ojson.GetBytes(payload, "type").String() != want {
+			t.Fatalf("initial response = %s, %v, want %s", payload, errRead, want)
+		}
+		if want == wsEventTypeCompleted && ojson.GetBytes(payload, "response.output.#").Int() != 1 {
+			t.Fatalf("replay items leaked into downstream completion: %s", payload)
 		}
 	}
 
-	executor.mu.Lock()
-	payloads := append([][]byte(nil), executor.streamPayloads...)
-	executor.mu.Unlock()
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2"}]}`)); errWrite != nil {
+		t.Fatalf("write follow-up downstream request: %v", errWrite)
+	}
+	_, payload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read replayed downstream response: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("replayed downstream payload type = %s, want %s: %s", got, wsEventTypeCompleted, payload)
+	}
 
+	upstreamMu.Lock()
+	payloads := slices.Clone(upstreamPayloads)
+	upstreamMu.Unlock()
+
+	if len(payloads) != 3 {
+		t.Fatalf("captured upstream payloads = %d, want 3", len(payloads))
+	}
+	if got := ojson.GetBytes(payloads[1], "previous_response_id").String(); got != "resp-1" {
+		t.Fatalf("second upstream previous_response_id = %s, want resp-1: %s", got, payloads[1])
+	}
+	replayed := payloads[2]
+	if ojson.GetBytes(replayed, "previous_response_id").Exists() {
+		t.Fatalf("previous_response_id leaked after real upstream read reset: %s", replayed)
+	}
+	input := ojson.GetBytes(replayed, "input")
+	assertJSONSemanticallyEqual(t, []byte(input.Get("#.id").Raw), `["msg-1","rs_1","msg_out-1","msg-2"]`)
+	if input.Get("1.encrypted_content").String() != encrypted {
+		t.Fatalf("reasoning content lost during replay: %s", input.Raw)
+	}
+}
+
+func TestResponsesWebsocketMediatesCodex426Fallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var upstreamMu sync.Mutex
+	var websocketUpgrades int
+	var httpPayloads [][]byte
+	var httpHeaders []http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			upstreamMu.Lock()
+			websocketUpgrades++
+			upstreamMu.Unlock()
+			w.WriteHeader(http.StatusUpgradeRequired)
+			return
+		}
+
+		body, errRead := io.ReadAll(r.Body)
+		if errRead != nil {
+			t.Errorf("read upstream HTTP body: %v", errRead)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		upstreamMu.Lock()
+		httpPayloads = append(httpPayloads, bytes.Clone(body))
+		httpHeaders = append(httpHeaders, r.Header.Clone())
+		call := len(httpPayloads)
+		upstreamMu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set(wsTurnStateHeader, "state-1")
+		switch call {
+		case 1:
+			const message = `{"type":"message","id":"out-1","role":"assistant","content":[{"type":"output_text","text":"first"}]}`
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"type":"response.output_item.done","output_index":0,"item":`+message+`}`)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"type":"response.completed","response":{"id":"resp-1","output":[`+message+`],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+		case 2:
+			_, _ = w.Write([]byte("data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"compact-summary\"}}\n\n"))
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-compact\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer upstream.Close()
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(codexexecutor.NewCodexAutoExecutor(&internalconfig.Config{
+		SDKConfig: internalconfig.SDKConfig{DisableImageGeneration: internalconfig.DisableImageGenerationAll},
+	}))
+	auth := &coreauth.Auth{
+		ID:       "auth-real-codex-426",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"api_key":    "sk-test",
+			"base_url":   upstream.URL,
+			"websockets": "true",
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("Register auth: %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "gpt-5-codex"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	defer downstream.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses/ws"
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, http.Header{"User-Agent": []string{"codex_cli_rs/1.0"}})
+	if errDial != nil {
+		t.Fatalf("dial downstream websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-5-codex","generate":false,"input":[]}`)); errWrite != nil {
+		t.Fatalf("write downstream prewarm: %v", errWrite)
+	}
+	_, prewarmCreated, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read prewarm created: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(prewarmCreated, "type").String(); got != "response.created" {
+		t.Fatalf("prewarm first payload type = %s, want response.created: %s", got, prewarmCreated)
+	}
+	prewarmResponseID := ojson.GetBytes(prewarmCreated, "response.id").String()
+	if prewarmResponseID == "" {
+		t.Fatal("prewarm response id is empty")
+	}
+	_, prewarmCompleted, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read prewarm completed: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(prewarmCompleted, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("prewarm second payload type = %s, want %s: %s", got, wsEventTypeCompleted, prewarmCompleted)
+	}
+	upstreamMu.Lock()
+	prewarmHTTPCalls := len(httpPayloads)
+	upstreamMu.Unlock()
+	if prewarmHTTPCalls != 0 {
+		t.Fatalf("upstream HTTP calls after prewarm = %d, want 0", prewarmHTTPCalls)
+	}
+
+	firstRequest := fmt.Sprintf(`{"type":"response.create","model":"gpt-5-codex","previous_response_id":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`, prewarmResponseID)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(firstRequest)); errWrite != nil {
+		t.Fatalf("write first downstream request: %v", errWrite)
+	}
+	_, metadataPayload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read first turn-state metadata: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(metadataPayload, "type").String(); got != "response.metadata" {
+		t.Fatalf("first fallback payload type = %s, want response.metadata: %s", got, metadataPayload)
+	}
+	if got := ojson.GetBytes(metadataPayload, "headers").Get(wsTurnStateHeader).String(); got != "state-1" {
+		t.Fatalf("turn-state metadata = %q, want state-1: %s", got, metadataPayload)
+	}
+	if got := len(ojson.GetBytes(metadataPayload, "headers").Map()); got != 1 {
+		t.Fatalf("metadata header count = %d, want 1: %s", got, metadataPayload)
+	}
+	readResponsesWebsocketTestEvent(t, conn, "response.output_item.done")
+	firstCompleted := readResponsesWebsocketTestEvent(t, conn, wsEventTypeCompleted)
+	if got := ojson.GetBytes(firstCompleted, "response.id").String(); got != "resp-1" {
+		t.Fatalf("first response id = %q, want resp-1: %s", got, firstCompleted)
+	}
+
+	compactRequest := []byte(`{"type":"response.create","model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"compaction_trigger"}],"client_metadata":{"x-codex-turn-state":"state-1"}}`)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, compactRequest); errWrite != nil {
+		t.Fatalf("write compact downstream request: %v", errWrite)
+	}
+	sawCompactMetadata := false
+	sawCompactionItem := false
+compactResponse:
+	for i := 0; i < 4; i++ {
+		_, payload, errRead := readResponsesWebsocketTestMessage(t, conn)
+		if errRead != nil {
+			t.Fatalf("read compact downstream response: %v", errRead)
+		}
+		switch ojson.GetBytes(payload, "type").String() {
+		case "response.metadata":
+			sawCompactMetadata = ojson.GetBytes(payload, "headers").Get(wsTurnStateHeader).String() == "state-1"
+		case "response.output_item.done":
+			sawCompactionItem = ojson.GetBytes(payload, "item.type").String() == "compaction"
+		case wsEventTypeCompleted:
+			break compactResponse
+		}
+	}
+	if !sawCompactMetadata {
+		t.Fatal("compact response did not bridge turn-state metadata")
+	}
+	if !sawCompactionItem {
+		t.Fatal("compact response did not forward compaction output item")
+	}
+
+	upstreamMu.Lock()
+	payloads := make([][]byte, len(httpPayloads))
+	for i := range httpPayloads {
+		payloads[i] = bytes.Clone(httpPayloads[i])
+	}
+	headers := make([]http.Header, len(httpHeaders))
+	for i := range httpHeaders {
+		headers[i] = httpHeaders[i].Clone()
+	}
+	upgradeCount := websocketUpgrades
+	upstreamMu.Unlock()
+	if upgradeCount != 1 {
+		t.Fatalf("upstream websocket upgrade count = %d, want 1", upgradeCount)
+	}
 	if len(payloads) != 2 {
-		t.Fatalf("upstream payload count = %d, want 2", len(payloads))
+		t.Fatalf("upstream HTTP payload count = %d, want 2", len(payloads))
 	}
-	secondPayload := payloads[1]
-	if ojson.GetBytesNoCopy(secondPayload, "previous_response_id").Exists() {
-		t.Fatalf("previous_response_id must not be injected when pending tool output is missing: %s", secondPayload)
+	for i, payload := range payloads {
+		if ojson.GetBytes(payload, "type").Exists() {
+			t.Fatalf("HTTP payload %d contains websocket type: %s", i, payload)
+		}
+		if ojson.GetBytes(payload, "previous_response_id").Exists() {
+			t.Fatalf("HTTP payload %d contains previous_response_id: %s", i, payload)
+		}
+		if ojson.GetBytes(payload, "generate").Exists() {
+			t.Fatalf("HTTP payload %d contains generate: %s", i, payload)
+		}
 	}
-	input := ojson.GetBytesNoCopy(secondPayload, "input").Array()
-	if len(input) != 3 {
-		t.Fatalf("second upstream input len = %d, want 3: %s", len(input), secondPayload)
+	firstInput := ojson.GetBytes(payloads[0], "input").Array()
+	if len(firstInput) != 1 || firstInput[0].Get("id").String() != "msg-1" {
+		t.Fatalf("first HTTP input is not the mediated user transcript: %s", payloads[0])
 	}
-	if input[0].Get("id").String() != "msg-1" || input[1].Get("id").String() != "fc-1" || input[2].Get("id").String() != "summary-1" {
-		t.Fatalf("unexpected merged upstream input when pending tool output is missing: %s", secondPayload)
+	compactInput := ojson.GetBytes(payloads[1], "input").Array()
+	if len(compactInput) != 3 ||
+		compactInput[0].Get("id").String() != "msg-1" ||
+		compactInput[1].Get("id").String() != "msg_out-1" ||
+		compactInput[2].Get("type").String() != "compaction_trigger" {
+		t.Fatalf("compact HTTP input is not the full transcript plus trigger: %s", payloads[1])
+	}
+	triggerCount := 0
+	for _, item := range compactInput {
+		if item.Get("type").String() == "compaction_trigger" {
+			triggerCount++
+		}
+	}
+	if triggerCount != 1 {
+		t.Fatalf("compact trigger count = %d, want 1: %s", triggerCount, payloads[1])
+	}
+	if got := headers[0].Get(wsTurnStateHeader); got != "" {
+		t.Fatalf("first HTTP request turn-state = %q, want empty", got)
+	}
+	if got := headers[1].Get(wsTurnStateHeader); got != "state-1" {
+		t.Fatalf("compact HTTP request turn-state = %q, want state-1", got)
 	}
 }
 
@@ -6321,7 +8687,7 @@ func TestResponsesWebsocketStripsGenerateWhenWebsocketAttemptFallsBackToHTTP(t *
 	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
 		t.Fatalf("write websocket message: %v", errWrite)
 	}
-	_, payload, errReadMessage := conn.ReadMessage()
+	_, payload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
 	if errReadMessage != nil {
 		t.Fatalf("read websocket message: %v", errReadMessage)
 	}
@@ -6446,7 +8812,7 @@ func TestResponsesWebsocketPinsOnlyWebsocketCapableAuth(t *testing.T) {
 		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(requests[i])); errWrite != nil {
 			t.Fatalf("write websocket message %d: %v", i+1, errWrite)
 		}
-		_, payload, errReadMessage := conn.ReadMessage()
+		_, payload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
 		if errReadMessage != nil {
 			t.Fatalf("read websocket message %d: %v", i+1, errReadMessage)
 		}
@@ -6676,7 +9042,7 @@ func TestShouldReleaseResponsesWebsocketPinnedAuth(t *testing.T) {
 		{name: "request timeout", err: &interfaces.ErrorMessage{StatusCode: http.StatusRequestTimeout, Error: fmt.Errorf("stream closed before response.completed")}, want: true},
 		{name: "service unavailable", err: &interfaces.ErrorMessage{StatusCode: http.StatusServiceUnavailable, Error: fmt.Errorf("websocket bootstrap failed")}, want: true},
 		{name: "bad request", err: &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("invalid request")}, want: false},
-		{name: "previous response missing", err: &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("previous_response_not_found")}, want: true},
+		{name: "previous response missing", err: &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errors.New(`{"error":{"code":"previous_response_not_found"}}`)}, want: true},
 		{name: "empty stream", err: &interfaces.ErrorMessage{StatusCode: http.StatusInternalServerError, Error: fmt.Errorf("empty_stream: upstream stream closed before first payload")}, want: true},
 	}
 	for _, tc := range cases {
@@ -6865,28 +9231,26 @@ func TestResponsesWebsocketReleasesPinnedAuthAfterStreamClosed408(t *testing.T) 
 }
 
 func TestNormalizeResponsesWebsocketRequestTreatsTranscriptReplacementAsReset(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","id":"msg-1"},{"type":"function_call","id":"fc-1","call_id":"call-1"},{"type":"function_call_output","id":"tool-out-1","call_id":"call-1"},{"type":"message","id":"assistant-1","role":"assistant"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","id":"assistant-1","role":"assistant"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"function_call","id":"fc-compact","call_id":"call-1","name":"tool"},{"type":"message","id":"msg-2"}]}`)
-
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	if ojson.GetBytesNoCopy(normalized, "previous_response_id").Exists() {
-		t.Fatalf("previous_response_id must not exist in transcript replacement mode")
-	}
-	items := ojson.GetBytesNoCopy(normalized, "input").Array()
-	if len(items) != 2 {
-		t.Fatalf("replacement input len = %d, want 2: %s", len(items), normalized)
-	}
-	if items[0].Get("id").String() != "fc-compact" || items[1].Get("id").String() != "msg-2" {
-		t.Fatalf("replacement transcript was not preserved as-is: %s", normalized)
-	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match replacement request")
+	last := []byte(`{"model":"test-model","input":[
+		{"type":"message","id":"msg-1"},
+		{"type":"function_call","id":"fc-1","call_id":"call-1","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call-1","output":"old"}
+	]}`)
+	completed := []byte(`[{"type":"message","id":"assistant-1","role":"assistant"}]`)
+	for _, tc := range []struct{ name, input string }{
+		{"function", `[{"type":"function_call","call_id":"call-1","name":"tool","arguments":"{}"},{"type":"message","id":"msg-2"}]`},
+		{"custom", `[{"type":"custom_tool_call","call_id":"call-1","name":"apply_patch","input":"patch"},{"type":"custom_tool_call_output","call_id":"call-1","output":"ok"},{"type":"message","id":"msg-2"}]`},
+		{"local shell", `[{"type":"local_shell_call","call_id":"call-1","action":{"type":"exec","command":["pwd"]}},{"type":"function_call_output","call_id":"call-1","output":"/tmp"}]`},
+		{"client search", `[{"type":"tool_search_call","execution":"client","call_id":"call-1","arguments":{"query":"shell"}},{"type":"tool_search_output","execution":"client","call_id":"call-1","status":"completed","tools":[]}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"type":"response.create","input":` + tc.input + `}`)
+			got, errMsg := normalizeResponsesWebsocketRequest(raw, last, completed, true)
+			if errMsg != nil {
+				t.Fatal(errMsg.Error)
+			}
+			assertJSONSemanticallyEqual(t, got, `{"model":"test-model","stream":true,"input":`+tc.input+`}`)
+		})
 	}
 }
 
@@ -6897,7 +9261,7 @@ func TestNormalizeResponsesWebsocketRequestDoesNotTreatDeveloperMessageAsReplace
 	]`)
 	raw := []byte(`{"type":"response.create","input":[{"type":"message","id":"dev-1","role":"developer"},{"type":"message","id":"msg-2"}]}`)
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -6911,31 +9275,36 @@ func TestNormalizeResponsesWebsocketRequestDoesNotTreatDeveloperMessageAsReplace
 		items[3].Get("id").String() != "msg-2" {
 		t.Fatalf("developer follow-up should preserve merge behavior: %s", normalized)
 	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match merged request")
-	}
 }
 
-func TestNormalizeResponsesWebsocketRequestDropsDuplicateFunctionCallsByCallID(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"function_call","id":"fc-1","call_id":"call-1"},{"type":"function_call_output","id":"tool-out-1","call_id":"call-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"function_call","id":"fc-1","call_id":"call-1","name":"tool"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"message","id":"msg-2"}]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-
-	items := ojson.GetBytesNoCopy(normalized, "input").Array()
-	if len(items) != 3 {
-		t.Fatalf("merged input len = %d, want 3: %s", len(items), normalized)
-	}
-	if items[0].Get("id").String() != "fc-1" ||
-		items[1].Get("id").String() != "tool-out-1" ||
-		items[2].Get("id").String() != "msg-2" {
-		t.Fatalf("unexpected merged input order: %s", normalized)
+func TestNormalizeResponsesWebsocketRequestScopesToolCallsByOutputType(t *testing.T) {
+	const (
+		function = `{"type":"function_call","id":"fc-1","call_id":"shared","name":"lookup","arguments":"{}"}`
+		result   = `{"type":"function_call_output","call_id":"shared","output":"found"}`
+		custom   = `{"type":"custom_tool_call","id":"ctc-1","call_id":"shared","name":"apply_patch","input":"patch"}`
+		applied  = `{"type":"custom_tool_call_output","call_id":"shared","output":"applied"}`
+		message  = `{"type":"message","id":"msg-2","role":"user","content":"new"}`
+	)
+	items := func(values ...string) string { return "[" + strings.Join(values, ",") + "]" }
+	history := items(function, result, custom, applied)
+	duplicates := items(
+		`{"type":"function_call","id":"fc-2","call_id":"shared","name":"lookup","arguments":"{}"}`,
+		`{"type":"custom_tool_call","id":"ctc-2","call_id":"shared","name":"apply_patch","input":"patch"}`,
+	)
+	for _, tc := range []struct{ name, previous, completed, next, want string }{
+		{"replay both kinds", items(function, result), items(custom), applied, history},
+		{"prior function result leaves custom call pending", items(function, result), items(custom), message, items(message)},
+		{"deduplicate within each kind", history, duplicates, message, items(function, result, custom, applied, message)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			last := []byte(`{"model":"test-model","input":` + tc.previous + `}`)
+			request := []byte(`{"type":"response.create","input":[` + tc.next + `]}`)
+			got, errMsg := normalizeResponsesWebsocketRequest(request, last, []byte(tc.completed), true)
+			if errMsg != nil {
+				t.Fatal(errMsg.Error)
+			}
+			assertJSONSemanticallyEqual(t, []byte(ojson.GetBytesNoCopy(got, "input").Raw), tc.want)
+		})
 	}
 }
 
@@ -6946,7 +9315,7 @@ func TestNormalizeResponsesWebsocketRequestDropsDuplicateInputItemsByID(t *testi
 	]`)
 	raw := []byte(`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"function_call","id":"fc-1","call_id":"call-2","name":"tool"},{"type":"function_call_output","id":"tool-out-1","call_id":"call-2"}]}`)
 
-	normalized, _, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, false, true)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -6963,207 +9332,168 @@ func TestNormalizeResponsesWebsocketRequestDropsDuplicateInputItemsByID(t *testi
 	}
 }
 
-func TestNormalizeResponsesWebsocketRequestTreatsCustomToolTranscriptReplacementAsReset(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","id":"msg-1"},{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"apply_patch"},{"type":"custom_tool_call_output","id":"tool-out-1","call_id":"call-1"},{"type":"message","id":"assistant-1","role":"assistant"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","id":"assistant-1","role":"assistant"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"custom_tool_call","id":"ctc-compact","call_id":"call-1","name":"apply_patch"},{"type":"custom_tool_call_output","id":"tool-out-compact","call_id":"call-1"},{"type":"message","id":"msg-2"}]}`)
-
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	if ojson.GetBytesNoCopy(normalized, "previous_response_id").Exists() {
-		t.Fatalf("previous_response_id must not exist in transcript replacement mode")
-	}
-	items := ojson.GetBytesNoCopy(normalized, "input").Array()
-	if len(items) != 3 {
-		t.Fatalf("replacement input len = %d, want 3: %s", len(items), normalized)
-	}
-	if items[0].Get("id").String() != "ctc-compact" ||
-		items[1].Get("id").String() != "tool-out-compact" ||
-		items[2].Get("id").String() != "msg-2" {
-		t.Fatalf("replacement transcript was not preserved as-is: %s", normalized)
-	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match replacement request")
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestDropsDuplicateCustomToolCallsByCallID(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"apply_patch"},{"type":"custom_tool_call_output","id":"tool-out-1","call_id":"call-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"apply_patch"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"message","id":"msg-2"}]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-
-	items := ojson.GetBytesNoCopy(normalized, "input").Array()
-	if len(items) != 3 {
-		t.Fatalf("merged input len = %d, want 3: %s", len(items), normalized)
-	}
-	if items[0].Get("id").String() != "ctc-1" ||
-		items[1].Get("id").String() != "tool-out-1" ||
-		items[2].Get("id").String() != "msg-2" {
-		t.Fatalf("unexpected merged input order: %s", normalized)
-	}
-}
-
-func TestDedupeResponsesWebsocketInputItemsByIDAfterRepair(t *testing.T) {
-	payload := []byte(`{"input":[{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"tool"},{"type":"custom_tool_call","id":"ctc-1","call_id":"call-2","name":"tool"},{"type":"custom_tool_call_output","id":"tool-out-1","call_id":"call-2"}]}`)
-
-	deduped := dedupeResponsesWebsocketInputItemsByID(payload)
-
-	items := ojson.GetBytesNoCopy(deduped, "input").Array()
-	if len(items) != 2 {
-		t.Fatalf("deduped input len = %d, want 2: %s", len(items), deduped)
-	}
-	if items[0].Get("id").String() != "ctc-1" ||
-		items[0].Get("call_id").String() != "call-2" ||
-		items[1].Get("id").String() != "tool-out-1" {
-		t.Fatalf("unexpected deduped input: %s", deduped)
-	}
-}
-
-func TestDedupeResponsesWebsocketInputItemsByIDKeepsReferencedToolCall(t *testing.T) {
-	// Two function_call items share the same id but carry different call_ids
-	// (e.g. the upstream reused the item id across a re-sent/repaired call).
-	// Only the first call_id has a matching function_call_output. Deduping by
-	// id must keep the referenced call so the output is not orphaned, which
-	// previously triggered an upstream 400 "No tool call found for function
-	// call output with call_id ...".
-	payload := []byte(`{"input":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"exec_command"},{"type":"function_call","id":"fc-1","call_id":"call-2","name":"exec_command"},{"type":"function_call_output","id":"fco-1","call_id":"call-1"}]}`)
-
-	deduped := dedupeResponsesWebsocketInputItemsByID(payload)
-
-	items := ojson.GetBytesNoCopy(deduped, "input").Array()
-	if len(items) != 2 {
-		t.Fatalf("deduped input len = %d, want 2: %s", len(items), deduped)
-	}
-	if items[0].Get("id").String() != "fc-1" ||
-		items[0].Get("call_id").String() != "call-1" ||
-		items[1].Get("id").String() != "fco-1" ||
-		items[1].Get("call_id").String() != "call-1" {
-		t.Fatalf("unexpected deduped input: %s", deduped)
-	}
-}
-
-func TestResponsesWebsocketCompactionResetsTurnStateOnCustomToolTranscriptReplacement(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	executor := &websocketCompactionCaptureExecutor{}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{ID: "auth-sse", Provider: executor.Identifier(), Status: coreauth.StatusActive}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
-	t.Cleanup(func() {
-		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-	})
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	h := NewOpenAIResponsesAPIHandler(base)
-	router := gin.New()
-	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
-	router.POST("/v1/responses/compact", h.Compact)
-
-	server := httptest.NewServer(router)
-	defer server.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
-	}
-	defer func() {
-		if errClose := conn.Close(); errClose != nil {
-			t.Fatalf("close websocket: %v", errClose)
-		}
-	}()
-
-	requests := []string{
-		`{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-1"}]}`,
-		`{"type":"response.create","input":[{"type":"custom_tool_call_output","call_id":"call-1","id":"tool-out-1"}]}`,
-	}
-	for i := range requests {
-		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(requests[i])); errWrite != nil {
-			t.Fatalf("write websocket message %d: %v", i+1, errWrite)
-		}
-		_, payload, errReadMessage := conn.ReadMessage()
-		if errReadMessage != nil {
-			t.Fatalf("read websocket message %d: %v", i+1, errReadMessage)
-		}
-		if got := ojson.GetBytesNoCopy(payload, "type").String(); got != wsEventTypeCompleted {
-			t.Fatalf("message %d payload type = %s, want %s", i+1, got, wsEventTypeCompleted)
-		}
-	}
-
-	compactResp, errPost := server.Client().Post(
-		server.URL+"/v1/responses/compact",
-		"application/json",
-		strings.NewReader(`{"model":"test-model","input":[{"type":"message","id":"summary-1"}]}`),
+func TestResponsesWebsocketReplacementKeepsPairedTools(t *testing.T) {
+	const (
+		callA            = `{"type":"function_call","id":"shared","call_id":"a","name":"lookup","arguments":"{}"}`
+		callB            = `{"type":"function_call","id":"shared","call_id":"b","name":"lookup","arguments":"{}"}`
+		customA          = `{"type":"custom_tool_call","id":"shared","call_id":"a","name":"apply_patch","input":"patch"}`
+		customB          = `{"type":"custom_tool_call","id":"shared","call_id":"b","name":"apply_patch","input":"patch"}`
+		outA             = `{"type":"function_call_output","id":"out-a","call_id":"a","output":"ok"}`
+		outB             = `{"type":"function_call_output","id":"out-b","call_id":"b","output":"ok"}`
+		customOutA       = `{"type":"custom_tool_call_output","id":"out-a","call_id":"a","output":"ok"}`
+		customOutB       = `{"type":"custom_tool_call_output","id":"out-b","call_id":"b","output":"ok"}`
+		sharedOutA       = `{"type":"function_call_output","id":"shared","call_id":"a","output":"ok"}`
+		search           = `{"type":"tool_search_call","execution":"client","id":"shared","call_id":"a","arguments":{"query":"shell"}}`
+		searchOut        = `{"type":"tool_search_output","execution":"client","id":"shared","call_id":"a","status":"completed","tools":[]}`
+		callAWithoutID   = `{"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"}`
+		customAWithoutID = `{"type":"custom_tool_call","call_id":"a","name":"apply_patch","input":"patch"}`
 	)
-	if errPost != nil {
-		t.Fatalf("compact request failed: %v", errPost)
+	request := func(items ...string) string {
+		return `{"input":[` + strings.Join(items, ",") + `]}`
 	}
-	if errClose := compactResp.Body.Close(); errClose != nil {
-		t.Fatalf("close compact response body: %v", errClose)
-	}
-	if compactResp.StatusCode != http.StatusOK {
-		t.Fatalf("compact status = %d, want %d", compactResp.StatusCode, http.StatusOK)
-	}
-
-	postCompact := `{"type":"response.create","input":[{"type":"custom_tool_call","id":"ctc-compact","call_id":"call-1","name":"apply_patch"},{"type":"custom_tool_call_output","id":"tool-out-compact","call_id":"call-1"},{"type":"message","id":"msg-2"}]}`
-	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(postCompact)); errWrite != nil {
-		t.Fatalf("write post-compact websocket message: %v", errWrite)
-	}
-	_, payload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read post-compact websocket message: %v", errReadMessage)
-	}
-	if got := ojson.GetBytesNoCopy(payload, "type").String(); got != wsEventTypeCompleted {
-		t.Fatalf("post-compact payload type = %s, want %s", got, wsEventTypeCompleted)
-	}
-
-	executor.mu.Lock()
-	defer executor.mu.Unlock()
-
-	if executor.compactPayload == nil {
-		t.Fatalf("compact payload was not captured")
-	}
-	if len(executor.streamPayloads) != 3 {
-		t.Fatalf("stream payload count = %d, want 3", len(executor.streamPayloads))
-	}
-
-	merged := executor.streamPayloads[2]
-	items := ojson.GetBytesNoCopy(merged, "input").Array()
-	if len(items) != 3 {
-		t.Fatalf("merged input len = %d, want 3: %s", len(items), merged)
-	}
-	if items[0].Get("id").String() != "ctc-compact" ||
-		items[1].Get("id").String() != "tool-out-compact" ||
-		items[2].Get("id").String() != "msg-2" {
-		t.Fatalf("unexpected post-compact input order: %s", merged)
-	}
-	if items[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("post-compact custom tool call id = %s, want call-1", items[0].Get("call_id").String())
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"first call referenced", request(callA, callB, outA), request(callA, outA)},
+		{"second call referenced", request(customA, customB, customOutB), request(customB, customOutB)},
+		{"both calls referenced", request(callA, outA, callB, outB), request(callAWithoutID, outA, callB, outB)},
+		{"both custom calls referenced", request(customA, customOutA, customB, customOutB), request(customAWithoutID, customOutA, customB, customOutB)},
+		{"shared item and call IDs across kinds", request(callA, outA, customA, customOutA),
+			request(callAWithoutID, `{"type":"function_call_output","call_id":"a","output":"ok"}`, customA, customOutA)},
+		{"call and output share id", request(callA, sharedOutA), request(callAWithoutID, sharedOutA)},
+		{"search call and output share id", request(search, searchOut),
+			request(`{"type":"tool_search_call","execution":"client","call_id":"a","arguments":{"query":"shell"}}`, searchOut)},
+		{"output and next call share id", request(callAWithoutID, sharedOutA, customB, customOutB),
+			request(callAWithoutID, `{"type":"function_call_output","call_id":"a","output":"ok"}`, customB, customOutB)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cache responsesWebsocketToolCache
+			got, _ := cache.prepareFallbackTurn([]byte(tc.input), true)
+			assertJSONSemanticallyEqual(t, got, tc.want)
+		})
 	}
 }
 
 func TestResponsesWebsocketCompactionResetsTurnStateOnTranscriptReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"function call starts fresh", `[{"type":"function_call","id":"fc-compact","call_id":"call-1","name":"tool","arguments":"{}"},{"type":"message","id":"msg-2"}]`},
+		{"custom pair reuses call ID", `[{"type":"custom_tool_call","id":"ctc-compact","call_id":"call-1","name":"apply_patch","input":"patch"},{"type":"custom_tool_call_output","id":"tool-out-compact","call_id":"call-1","output":"applied"},{"type":"message","id":"msg-2"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+
+			executor := &websocketCompactionCaptureExecutor{}
+			executor.responses = [][]byte{
+				[]byte(`{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"tool","arguments":"{}"}]}}`),
+			}
+			manager := coreauth.NewManager(nil, nil, nil)
+			manager.RegisterExecutor(executor)
+			auth := &coreauth.Auth{ID: "auth-sse", Provider: executor.Identifier(), Status: coreauth.StatusActive}
+			if _, err := manager.Register(context.Background(), auth); err != nil {
+				t.Fatalf("Register auth: %v", err)
+			}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
+			t.Cleanup(func() {
+				registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+			})
+
+			base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+			h := NewOpenAIResponsesAPIHandler(base)
+			router := gin.New()
+			router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+			router.POST("/v1/responses/compact", h.Compact)
+
+			server := httptest.NewServer(router)
+			defer server.Close()
+
+			sessionID := t.Name()
+			threadID := "thread-" + t.Name()
+			wsHeaders := http.Header{}
+			wsHeaders.Set("X-Client-Request-Id", threadID)
+			wsHeaders.Set("Session-Id", sessionID)
+			wsHeaders.Set("Thread-Id", threadID)
+			wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+			conn, _, err := websocket.DefaultDialer.Dial(wsURL, wsHeaders)
+			if err != nil {
+				t.Fatalf("dial websocket: %v", err)
+			}
+			defer func() {
+				if errClose := conn.Close(); errClose != nil {
+					t.Fatalf("close websocket: %v", errClose)
+				}
+			}()
+
+			send := func(request string) {
+				t.Helper()
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+					t.Fatal(err)
+				}
+				_, payload, errRead := readResponsesWebsocketTestMessage(t, conn)
+				if errRead != nil {
+					t.Fatal(errRead)
+				}
+				if got := ojson.GetBytesNoCopy(payload, "type").String(); got != wsEventTypeCompleted {
+					t.Fatalf("response type = %s, want %s", got, wsEventTypeCompleted)
+				}
+			}
+
+			send(`{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-1"}]}`)
+			send(`{"type":"response.create","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1","output":"old result"}]}`)
+
+			compactReq, errReq := http.NewRequest(
+				http.MethodPost,
+				server.URL+"/v1/responses/compact",
+				strings.NewReader(`{"model":"test-model","input":[{"type":"message","id":"summary-1"}]}`),
+			)
+			if errReq != nil {
+				t.Fatalf("create compact request: %v", errReq)
+			}
+			compactReq.Header.Set("Content-Type", "application/json")
+			compactReq.Header.Set("Session-Id", sessionID)
+			compactReq.Header.Set("Thread-Id", threadID)
+			compactResp, errPost := server.Client().Do(compactReq)
+			if errPost != nil {
+				t.Fatalf("compact request failed: %v", errPost)
+			}
+			if errClose := compactResp.Body.Close(); errClose != nil {
+				t.Fatalf("close compact response body: %v", errClose)
+			}
+			if compactResp.StatusCode != http.StatusOK {
+				t.Fatalf("compact status = %d, want %d", compactResp.StatusCode, http.StatusOK)
+			}
+
+			// The replacement owns its tools, even when it reuses a pre-compact call ID.
+			send(`{"type":"response.create","input":` + tc.input + `}`)
+			executor.mu.Lock()
+			defer executor.mu.Unlock()
+			if executor.compactPayload == nil || len(executor.payloads) != 3 {
+				t.Fatalf("compact captured = %t, stream requests = %d", executor.compactPayload != nil, len(executor.payloads))
+			}
+			if !slices.Equal(executor.dropReasons, []string{"compact_replay"}) {
+				t.Fatalf("upstream drops = %v, want one compact_replay", executor.dropReasons)
+			}
+			before := ojson.GetBytesNoCopy(executor.payloads[1], "input")
+			if before.Get("1.type").String() != "function_call" || before.Get("2.output").String() != "old result" {
+				t.Fatalf("pre-compact transcript lost the function pair: %s", before.Raw)
+			}
+			after := ojson.GetBytesNoCopy(executor.payloads[2], "input")
+			assertJSONSemanticallyEqual(t, []byte(after.Raw), tc.input)
+		})
+	}
+}
+
+func TestResponsesWebsocketMarkerlessFullTranscriptDropsUpstream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	executor := &websocketCompactionCaptureExecutor{}
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{ID: "auth-sse", Provider: executor.Identifier(), Status: coreauth.StatusActive}
+	auth := &coreauth.Auth{ID: "auth-markerless-compact", Provider: executor.Identifier(), Status: coreauth.StatusActive}
 	if _, err := manager.Register(context.Background(), auth); err != nil {
 		t.Fatalf("Register auth: %v", err)
 	}
@@ -7176,7 +9506,6 @@ func TestResponsesWebsocketCompactionResetsTurnStateOnTranscriptReplacement(t *t
 	h := NewOpenAIResponsesAPIHandler(base)
 	router := gin.New()
 	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
-	router.POST("/v1/responses/compact", h.Compact)
 
 	server := httptest.NewServer(router)
 	defer server.Close()
@@ -7192,73 +9521,58 @@ func TestResponsesWebsocketCompactionResetsTurnStateOnTranscriptReplacement(t *t
 		}
 	}()
 
-	requests := []string{
-		`{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-1"}]}`,
-		`{"type":"response.create","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`,
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"test-model","input":[{"type":"message","role":"user","id":"msg-1","content":"old prompt"}]}`)); errWrite != nil {
+		t.Fatalf("write initial websocket message: %v", errWrite)
 	}
-	for i := range requests {
-		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(requests[i])); errWrite != nil {
-			t.Fatalf("write websocket message %d: %v", i+1, errWrite)
-		}
-		_, payload, errReadMessage := conn.ReadMessage()
-		if errReadMessage != nil {
-			t.Fatalf("read websocket message %d: %v", i+1, errReadMessage)
-		}
-		if got := ojson.GetBytesNoCopy(payload, "type").String(); got != wsEventTypeCompleted {
-			t.Fatalf("message %d payload type = %s, want %s", i+1, got, wsEventTypeCompleted)
-		}
-	}
-
-	compactResp, errPost := server.Client().Post(
-		server.URL+"/v1/responses/compact",
-		"application/json",
-		strings.NewReader(`{"model":"test-model","input":[{"type":"message","id":"summary-1"}]}`),
-	)
-	if errPost != nil {
-		t.Fatalf("compact request failed: %v", errPost)
-	}
-	if errClose := compactResp.Body.Close(); errClose != nil {
-		t.Fatalf("close compact response body: %v", errClose)
-	}
-	if compactResp.StatusCode != http.StatusOK {
-		t.Fatalf("compact status = %d, want %d", compactResp.StatusCode, http.StatusOK)
-	}
-
-	// Simulate a post-compaction client turn that replaces local history with a compacted transcript.
-	// The websocket handler must treat this as a state reset, not append it to stale pre-compaction state.
-	postCompact := `{"type":"response.create","input":[{"type":"function_call","id":"fc-compact","call_id":"call-1","name":"tool"},{"type":"message","id":"msg-2"}]}`
-	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(postCompact)); errWrite != nil {
-		t.Fatalf("write post-compact websocket message: %v", errWrite)
-	}
-	_, payload, errReadMessage := conn.ReadMessage()
+	_, payload, errReadMessage := readResponsesWebsocketTestMessage(t, conn)
 	if errReadMessage != nil {
-		t.Fatalf("read post-compact websocket message: %v", errReadMessage)
+		t.Fatalf("read initial websocket message: %v", errReadMessage)
 	}
-	if got := ojson.GetBytesNoCopy(payload, "type").String(); got != wsEventTypeCompleted {
-		t.Fatalf("post-compact payload type = %s, want %s", got, wsEventTypeCompleted)
+	if got := ojson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("initial payload type = %s, want %s", got, wsEventTypeCompleted)
+	}
+
+	// A rejected frame can carry a compaction item without replacing the session.
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.replace","input":[{"type":"compaction_summary","summary":"unused"}]}`)); errWrite != nil {
+		t.Fatalf("send unsupported frame: %v", errWrite)
+	}
+	_, rejected, errRead := readResponsesWebsocketTestMessage(t, conn)
+	if errRead != nil || ojson.GetBytesNoCopy(rejected, "type").String() != "error" {
+		t.Fatalf("expected an error frame, got %s (read error %v)", rejected, errRead)
+	}
+
+	markerlessCompact := fmt.Sprintf(
+		`{"type":"response.create","input":[{"type":"message","role":"user","id":"summary-msg","content":[{"type":"input_text","text":%q}]},{"type":"message","role":"user","id":"msg-2","content":"question after compact"}]}`,
+		codexLocalCompactionSummaryPrefix+"\ncompacted summary",
+	)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(markerlessCompact)); errWrite != nil {
+		t.Fatalf("write markerless compact websocket message: %v", errWrite)
+	}
+	_, payload, errReadMessage = readResponsesWebsocketTestMessage(t, conn)
+	if errReadMessage != nil {
+		t.Fatalf("read markerless compact websocket message: %v", errReadMessage)
+	}
+	if got := ojson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("markerless compact payload type = %s, want %s", got, wsEventTypeCompleted)
 	}
 
 	executor.mu.Lock()
 	defer executor.mu.Unlock()
 
-	if executor.compactPayload == nil {
-		t.Fatalf("compact payload was not captured")
+	if len(executor.payloads) != 2 {
+		t.Fatalf("stream payload count = %d, want 2", len(executor.payloads))
 	}
-	if len(executor.streamPayloads) != 3 {
-		t.Fatalf("stream payload count = %d, want 3", len(executor.streamPayloads))
+	if !slices.Equal(executor.dropReasons, []string{"compact_replay"}) {
+		t.Fatalf("upstream drops = %v, want one compact_replay", executor.dropReasons)
 	}
 
-	merged := executor.streamPayloads[2]
-	items := ojson.GetBytesNoCopy(merged, "input").Array()
+	merged := executor.payloads[1]
+	items := ojson.GetBytes(merged, "input").Array()
 	if len(items) != 2 {
-		t.Fatalf("merged input len = %d, want 2: %s", len(items), merged)
+		t.Fatalf("markerless compact input len = %d, want compact replacement items without stale merge: %s", len(items), merged)
 	}
-	if items[0].Get("id").String() != "fc-compact" ||
-		items[1].Get("id").String() != "msg-2" {
-		t.Fatalf("unexpected post-compact input order: %s", merged)
-	}
-	if items[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("post-compact function call id = %s, want call-1", items[0].Get("call_id").String())
+	if items[0].Get("id").String() != "summary-msg" || items[1].Get("id").String() != "msg-2" {
+		t.Fatalf("unexpected markerless compact input: %s", merged)
 	}
 }
 
@@ -7272,12 +9586,19 @@ func TestInputContainsFullTranscriptFalseForAssistantMessageOnly(t *testing.T) {
 	}
 }
 
-func TestInputContainsFullTranscriptDetectsCompactionItem(t *testing.T) {
-	for _, typ := range []string{"compaction", "compaction_summary"} {
+func TestInputContainsFullTranscriptDetectsCompactionReplayItem(t *testing.T) {
+	for _, typ := range []string{"compaction", "compaction_summary", "context_compaction"} {
 		input := ojson.Parse(`[{"type":"message","role":"user","content":"hello"},{"type":"` + typ + `","encrypted_content":"summary"}]`)
 		if !inputContainsFullTranscript(input) {
 			t.Fatalf("expected full transcript for type=%s", typ)
 		}
+	}
+}
+
+func TestInputContainsFullTranscriptFalseForCompactionTriggerOnly(t *testing.T) {
+	input := ojson.Parse(`[{"type":"compaction_trigger"}]`)
+	if inputContainsFullTranscript(input) {
+		t.Fatal("compaction_trigger alone must not be treated as full transcript")
 	}
 }
 
@@ -7291,6 +9612,218 @@ func TestInputContainsFullTranscriptFalseForIncremental(t *testing.T) {
 		if inputContainsFullTranscript(ojson.Parse(raw)) {
 			t.Fatalf("incremental input must not be detected as full transcript: %s", raw)
 		}
+	}
+}
+
+func TestResponsesWebsocketTurnStateMetadataPayloadIsScopedAndDeduplicated(t *testing.T) {
+	headers := http.Header{}
+	headers.Set(wsTurnStateHeader, "state-1")
+	headers.Set("Set-Cookie", "secret=value")
+	payload := responsesWebsocketTurnStateMetadataPayload(headers, nil, []byte(`{"type":"response.created"}`))
+	if got := ojson.GetBytes(payload, "type").String(); got != "response.metadata" {
+		t.Fatalf("metadata type = %q, want response.metadata: %s", got, payload)
+	}
+	metadataHeaders := ojson.GetBytes(payload, "headers").Map()
+	if len(metadataHeaders) != 1 || metadataHeaders[wsTurnStateHeader].String() != "state-1" {
+		t.Fatalf("metadata headers = %v, want only turn-state: %s", metadataHeaders, payload)
+	}
+	for _, event := range []string{
+		`{"type":"response.metadata","headers":{"x-codex-turn-state":"state-1"}}`,
+		`{"type":"response.metadata","headers":{"X-Codex-Turn-State":"state-1"}}`,
+		`{"type":"response.metadata","headers":{"x-codex-turn-state":["state-1","state-2"]}}`,
+	} {
+		matching := []byte(event)
+		if duplicate := responsesWebsocketTurnStateMetadataPayload(headers, nil, matching); len(duplicate) != 0 {
+			t.Errorf("duplicated incoming turn state for %s", event)
+		}
+		if duplicate := responsesWebsocketTurnStateMetadataPayload(headers, [][]byte{matching}, []byte(`{"type":"response.created"}`)); len(duplicate) != 0 {
+			t.Errorf("duplicated buffered turn state for %s", event)
+		}
+	}
+	different := []byte(`{"type":"response.metadata","headers":{"x-codex-turn-state":["state-2","state-1"]}}`)
+	if got := responsesWebsocketTurnStateMetadataPayload(headers, nil, different); len(got) == 0 {
+		t.Fatal("handshake state must precede a different first metadata value")
+	}
+	if got := responsesWebsocketTurnStateMetadataPayload(headers, [][]byte{different}, payload); len(got) == 0 {
+		t.Fatal("Codex keeps the first state even when a later frame matches the handshake")
+	}
+}
+
+func TestResponsesWebsocketPreviousResponseReplayUsesStructuredErrorCode(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		body         string
+		wantRecovery bool
+	}{
+		{"explicit prompt error", `{"error":{"code":"invalid_prompt","message":"previous response with id 'resp-1' not found"}}`, false},
+		{"quoted code", `{"error":{"code":"invalid_prompt","message":"input mentioned previous_response_not_found"}}`, false},
+		{"quoted legacy message", `{"error":{"code":"invalid_prompt","message":"No response found for previous_response_id resp_123"}}`, false},
+		{"previous response code", `{"error":{"code":"previous_response_not_found","message":"previous response missing"}}`, true},
+		{"legacy message", `{"error":{"type":"invalid_request_error","message":"No response found for previous_response_id resp_123"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errors.New(tc.body)}
+			if got := shouldRetryResponsesWebsocketTranscriptReplay(errMsg); got != tc.wantRecovery {
+				t.Fatalf("transcript replay = %v, want %v", got, tc.wantRecovery)
+			}
+			if got := shouldReleaseResponsesWebsocketPinnedAuth(errMsg); got != tc.wantRecovery {
+				t.Fatalf("release pinned auth = %v, want %v", got, tc.wantRecovery)
+			}
+		})
+	}
+}
+
+func TestResponsesWebsocketManagedTurnRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		code        string
+		fullContext bool
+		status      int
+	}{
+		{"previous_response_not_found", true, http.StatusConflict},
+		{"upstream_websocket_lost", false, http.StatusBadGateway},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			cause := &coreexecutor.UpstreamWebsocketTurnError{FullContextRequired: tc.fullContext, EventID: "failed-turn"}
+			if shouldReleaseResponsesWebsocketPinnedAuth(&interfaces.ErrorMessage{StatusCode: tc.status, Error: cause}) {
+				t.Fatal("a turn error must preserve the pinned credential")
+			}
+			executor := &websocketCanonicalRollbackExecutor{failErr: cause}
+			conn := newResponsesWebsocketReplayTestConn(t, executor)
+			root := `{"type":"response.create","model":"test-model","input":[]}`
+			sendResponsesWebsocketTestRequest(t, conn, root)
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"failed-turn","previous_response_id":"resp-1","input":[]}`)); err != nil {
+				t.Fatal(err)
+			}
+			_, payload, err := readResponsesWebsocketTestMessage(t, conn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			event := ojson.ParseBytes(payload)
+			if event.Get("status").Int() != int64(tc.status) || event.Get("error.code").String() != tc.code || event.Get("error.event_id").String() != cause.EventID {
+				t.Fatalf("unexpected turn error: %s", payload)
+			}
+			sendResponsesWebsocketTestRequest(t, conn, root)
+			if got := len(executor.Payloads()); got != 3 {
+				t.Fatalf("upstream saw %d requests for three client turns", got)
+			}
+		})
+	}
+}
+
+func TestResponsesWebsocketConnectionLimitTriggersTranscriptReplay(t *testing.T) {
+	errMsg := &interfaces.ErrorMessage{
+		StatusCode: http.StatusTooManyRequests,
+		Error:      errors.New(`{"error":{"code":"websocket_connection_limit_reached","message":"too many websockets"}}`),
+	}
+	if !shouldRetryResponsesWebsocketTranscriptReplay(errMsg) {
+		t.Fatal("websocket connection limit must trigger transcript replay")
+	}
+
+	errMsg = &interfaces.ErrorMessage{
+		StatusCode: http.StatusTooManyRequests,
+		Error:      errors.New(`{"error":{"code":"rate_limit_exceeded","message":"too many requests"}}`),
+	}
+	if shouldRetryResponsesWebsocketTranscriptReplay(errMsg) {
+		t.Fatal("ordinary rate limit must not trigger transcript replay")
+	}
+}
+
+func TestResponsesWebsocketErrorPayloadPreservesStructuredCodeForReplay(t *testing.T) {
+	payload := []byte(`{"type":"response.failed","response":{"error":{"code":"invalid_prompt","message":"previous response with id 'resp-1' not found"}}}`)
+	errMsg := responsesWebsocketErrorMessageFromPayload(payload)
+	if shouldRetryResponsesWebsocketTranscriptReplay(errMsg) {
+		t.Fatal("response.failed with non-previous-response code must not trigger transcript replay")
+	}
+
+	payload = []byte(`{"type":"response.failed","response":{"error":{"code":"previous_response_not_found","message":"previous response missing"}}}`)
+	errMsg = responsesWebsocketErrorMessageFromPayload(payload)
+	if !shouldRetryResponsesWebsocketTranscriptReplay(errMsg) {
+		t.Fatal("response.failed with previous_response_not_found code must trigger transcript replay")
+	}
+
+	payload = []byte(`{"type":"error","status":400,"code":"invalid_prompt","message":"previous response with id 'resp-1' not found"}`)
+	errMsg = responsesWebsocketErrorMessageFromPayload(payload)
+	if shouldRetryResponsesWebsocketTranscriptReplay(errMsg) {
+		t.Fatal("top-level non-previous-response code must not trigger transcript replay")
+	}
+}
+
+func TestResponsesWebsocketResponseFailedInfersAuthStatuses(t *testing.T) {
+	tests := []struct {
+		name   string
+		raw    string
+		status int
+	}{
+		{
+			name:   "rate limit",
+			raw:    `{"type":"response.failed","response":{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"too many requests"}}}`,
+			status: http.StatusTooManyRequests,
+		},
+		{
+			name:   "model capacity",
+			raw:    `{"type":"response.failed","response":{"error":{"code":"model_at_capacity","message":"busy"}}}`,
+			status: http.StatusTooManyRequests,
+		},
+		{
+			name:   "insufficient quota",
+			raw:    `{"type":"response.failed","response":{"error":{"code":"insufficient_quota","message":"quota exceeded"}}}`,
+			status: http.StatusTooManyRequests,
+		},
+		{
+			name:   "usage not included",
+			raw:    `{"type":"response.failed","response":{"error":{"code":"usage_not_included","message":"upgrade to Plus"}}}`,
+			status: http.StatusTooManyRequests,
+		},
+		{
+			name:   "authentication",
+			raw:    `{"type":"response.failed","response":{"error":{"type":"authentication_error","message":"expired token"}}}`,
+			status: http.StatusUnauthorized,
+		},
+		{
+			name:   "permission",
+			raw:    `{"type":"response.failed","response":{"error":{"type":"permission_error","message":"forbidden"}}}`,
+			status: http.StatusForbidden,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errMsg := responsesWebsocketErrorMessageFromPayload([]byte(tt.raw))
+			if errMsg.StatusCode != tt.status {
+				t.Fatalf("status = %d, want %d", errMsg.StatusCode, tt.status)
+			}
+			if !shouldReleaseResponsesWebsocketPinnedAuth(errMsg) {
+				t.Fatalf("status %d must release pinned auth", tt.status)
+			}
+		})
+	}
+}
+
+func TestResponsesWebsocketResponseFailedInfersRequestStatus(t *testing.T) {
+	for _, code := range []string{"invalid_prompt", "bio_policy", "cyber_policy", "misalignment_policy_violation", "budget_reached"} {
+		t.Run(code, func(t *testing.T) {
+			payload := []byte(fmt.Sprintf(`{"type":"response.failed","response":{"error":{"code":%q,"message":"request rejected"}}}`, code))
+			errMsg := responsesWebsocketErrorMessageFromPayload(payload)
+			if errMsg.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d", errMsg.StatusCode, http.StatusBadRequest)
+			}
+			if shouldReleaseResponsesWebsocketPinnedAuth(errMsg) {
+				t.Fatal("request error must retain pinned auth")
+			}
+			if shouldRetryResponsesWebsocketTranscriptReplay(errMsg) {
+				t.Fatal("request error must terminate replay")
+			}
+			if got := errMsg.Error.Error(); got != string(payload) {
+				t.Fatalf("error payload = %s, want %s", got, payload)
+			}
+		})
+	}
+}
+
+func TestResponsesWebsocketResponseFailedDefaultsToBadGateway(t *testing.T) {
+	payload := []byte(`{"type":"response.failed","response":{"error":{"code":"upstream_failure","message":"upstream failed"}}}`)
+	errMsg := responsesWebsocketErrorMessageFromPayload(payload)
+	if errMsg.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", errMsg.StatusCode, http.StatusBadGateway)
 	}
 }
 
@@ -7313,7 +9846,7 @@ func TestNormalizeSubsequentRequestCompactSkipsMerge(t *testing.T) {
 		{"type":"compaction","encrypted_content":"conversation summary"}
 	]}`)
 
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -7330,10 +9863,7 @@ func TestNormalizeSubsequentRequestCompactSkipsMerge(t *testing.T) {
 	}
 }
 
-func TestNormalizeSubsequentRequestReasoningContinuationWithPreviousResponseID(t *testing.T) {
-	lastRequest := []byte(`{"model":"gpt-5.6-terra","stream":true,"input":[{"type":"message","role":"user","id":"old-user","content":"long history"}]}`)
-	lastResponseOutput := []byte(`[{"type":"function_call","id":"old-call","call_id":"old-call","name":"lookup","arguments":"{}"}]`)
-
+func TestResponsesWebsocketPassthroughPreservesReasoningContinuation(t *testing.T) {
 	for _, requestType := range []string{"response.create", "response.append"} {
 		t.Run(requestType, func(t *testing.T) {
 			raw := []byte(`{"type":"` + requestType + `","previous_response_id":"resp-1","input":[
@@ -7341,7 +9871,7 @@ func TestNormalizeSubsequentRequestReasoningContinuationWithPreviousResponseID(t
 				{"type":"function_call_output","id":"output-1","call_id":"old-call","output":"result"}
 			]}`)
 
-			normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+			normalized, errMsg := normalizeResponsesWebsocketPassthroughRequest(raw, "gpt-5.6-terra")
 			if errMsg != nil {
 				t.Fatalf("unexpected error: %v", errMsg.Error)
 			}
@@ -7357,34 +9887,24 @@ func TestNormalizeSubsequentRequestReasoningContinuationWithPreviousResponseID(t
 }
 
 func TestResponsesWebsocketOutputCollectorRestoresCompletedOutput(t *testing.T) {
-	outputItemsByIndex := make(map[int64][]byte)
-	var outputItemsFallback [][]byte
+	var generic responsesWebsocketOutput
+	codex := responsesWebsocketOutput{codexClient: true}
 	for _, payload := range [][]byte{
 		[]byte(`{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"reply-1","role":"assistant"}}`),
 		[]byte(`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"summary-1","summary":[]}}`),
 		[]byte(`{"type":"response.output_item.done","item":{"type":"function_call","id":"call-1","call_id":"call-1","name":"exec","arguments":"{}"}}`),
 	} {
-		collectResponsesWebsocketOutputItem(payload, outputItemsByIndex, &outputItemsFallback)
+		generic.addDone(payload, nil)
+		codex.addDone(payload, nil)
 	}
-
-	output := responseCompletedOutputFromPayload(
-		[]byte(`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`),
-		outputItemsByIndex,
-		outputItemsFallback,
-	)
-	items := ojson.GetBytesNoCopy(output, "@this").Array()
-	if len(items) != 3 {
-		t.Fatalf("collected output len = %d, want 3: %s", len(items), output)
-	}
-	wantIDs := []string{"summary-1", "reply-1", "call-1"}
-	for i, wantID := range wantIDs {
-		if got := items[i].Get("id").String(); got != wantID {
-			t.Fatalf("output[%d].id = %q, want %q: %s", i, got, wantID, output)
-		}
-	}
+	completion := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`)
+	snapshot, _ := generic.complete(completion, nil)
+	assertJSONSemanticallyEqual(t, []byte(ojson.GetBytes(snapshot, "response.output.#.id").Raw), `["summary-1","reply-1","call-1"]`)
+	_, replay := codex.complete(completion, nil)
+	assertJSONSemanticallyEqual(t, []byte(ojson.GetBytes(replay, "#.id").Raw), `["reply-1","summary-1","call-1"]`)
 }
 
-func TestNormalizeSubsequentRequestCompactMergesWhenCompactionReplayUnsupported(t *testing.T) {
+func TestNormalizeSubsequentRequestContextCompactionSkipsMergeAndPreviousResponseID(t *testing.T) {
 	lastRequest := []byte(`{"model":"gpt-5.4","stream":true,"input":[
 		{"type":"message","role":"user","id":"msg-1","content":"original long prompt"},
 		{"type":"message","role":"assistant","id":"msg-2","content":"original long response"},
@@ -7395,31 +9915,56 @@ func TestNormalizeSubsequentRequestCompactMergesWhenCompactionReplayUnsupported(
 		{"type":"message","role":"assistant","id":"msg-3","content":"another assistant reply"},
 		{"type":"function_call","id":"fc-2","call_id":"call-stale","name":"read","arguments":"{}"}
 	]`)
+
+	raw := []byte(`{"type":"response.create","previous_response_id":"resp-old","input":[
+		{"type":"message","role":"user","id":"msg-1c","content":"compacted user msg"},
+		{"type":"context_compaction","encrypted_content":"conversation summary"}
+	]}`)
+
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
+	if errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	if ojson.GetBytes(normalized, "previous_response_id").Exists() {
+		t.Fatalf("previous_response_id must be removed for compact transcript replacement: %s", normalized)
+	}
+
+	input := ojson.GetBytes(normalized, "input").Array()
+	if len(input) != 2 {
+		t.Fatalf("input len = %d, want 2 (compacted only); stale state was not skipped: %s", len(input), normalized)
+	}
+	if input[0].Get("id").String() != "msg-1c" {
+		t.Fatalf("input[0].id = %q, want %q", input[0].Get("id").String(), "msg-1c")
+	}
+	if input[1].Get("type").String() != "context_compaction" {
+		t.Fatalf("input[1].type = %q, want %q", input[1].Get("type").String(), "context_compaction")
+	}
+}
+
+func TestNormalizeResponsesWebsocketRejectsUnsupportedCompactionReplay(t *testing.T) {
+	lastRequest := []byte(`{"model":"gpt-5.4","stream":true,"input":[
+		{"type":"message","role":"user","id":"msg-1","content":"original long prompt"}
+	]}`)
 	raw := []byte(`{"type":"response.create","input":[
 		{"type":"message","role":"user","id":"msg-1c","content":"compacted user msg"},
 		{"type":"compaction","encrypted_content":"conversation summary"}
 	]}`)
 
-	normalized, _, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, false, false)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, nil, false)
+	if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest || !strings.Contains(errMsg.Error.Error(), "does not support compacted transcript replay") {
+		t.Fatalf("unsupported compact replay error = %#v", errMsg)
+	}
+	if len(normalized) != 0 {
+		t.Fatalf("unsupported compact replay produced upstream payload: %s", normalized)
 	}
 
-	input := ojson.GetBytesNoCopy(normalized, "input").Array()
-	if len(input) != 7 {
-		t.Fatalf("input len = %d, want 7 (merged fallback without compaction items)", len(input))
+	firstRequest, _ := ojson.SetBytes(raw, "model", "gpt-5.4")
+	normalized, errMsg = normalizeResponsesWebsocketRequest(firstRequest, nil, nil, false)
+	if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("first unsupported compact replay error = %#v", errMsg)
 	}
-	wantIDs := []string{"msg-1", "msg-2", "fc-1", "fco-1", "msg-3", "fc-2", "msg-1c"}
-	for i, want := range wantIDs {
-		got := input[i].Get("id").String()
-		if got != want {
-			t.Fatalf("input[%d].id = %q, want %q", i, got, want)
-		}
-	}
-	for _, item := range input {
-		if item.Get("type").String() == "compaction" || item.Get("type").String() == "compaction_summary" {
-			t.Fatalf("compaction items must be stripped for unsupported downstream fallback: %s", item.Raw)
-		}
+	if len(normalized) != 0 {
+		t.Fatalf("first unsupported compact replay produced upstream payload: %s", normalized)
 	}
 }
 
@@ -7432,28 +9977,74 @@ func TestNormalizeSubsequentRequestDropsConsumedCompactionTrigger(t *testing.T) 
 		{"type":"compaction_trigger"}
 	]}`)
 
-	_, stateAfterTrigger, errMsg := normalizeResponsesWebsocketRequestWithMode(triggerRequest, lastRequest, nil, false, false)
+	trigger, errMsg := normalizeResponsesWebsocketRequest(triggerRequest, lastRequest, nil, false)
 	if errMsg != nil {
 		t.Fatalf("normalize trigger request: %v", errMsg.Error)
 	}
 
+	stateAfterTrigger := responsesWebsocketSnapshotWithoutCompactionTriggers(trigger)
 	compactionOutput := []byte(`[
 		{"type":"compaction","id":"cmp-1","encrypted_content":"opaque"}
 	]`)
-	replayRequest := []byte(`{"type":"response.create","input":[
-		{"type":"message","role":"developer","id":"msg-new-context","content":"new context"},
-		{"type":"compaction","id":"cmp-1","encrypted_content":"opaque"},
-		{"type":"message","role":"user","id":"msg-next","content":"continue"}
-	]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequestWithMode(replayRequest, stateAfterTrigger, compactionOutput, false, false)
-	if errMsg != nil {
-		t.Fatalf("normalize compact replay: %v", errMsg.Error)
-	}
-	for _, item := range ojson.GetBytesNoCopy(normalized, "input").Array() {
-		if item.Get("type").String() == "compaction_trigger" {
-			t.Fatalf("consumed compaction_trigger was replayed: %s", normalized)
+	for _, tc := range []struct {
+		request string
+		wantIDs []string
+	}{
+		{`{"type":"response.append","input":[{"type":"message","id":"msg-next"}]}`,
+			[]string{"msg-old", "msg-tool-output", "cmp-1", "msg-next"}},
+		{`{"type":"response.create","input":[{"type":"compaction","id":"cmp-1","encrypted_content":"opaque"},{"type":"message","id":"msg-next"}]}`,
+			[]string{"cmp-1", "msg-next"}},
+	} {
+		replay, errMsg := normalizeResponsesWebsocketRequest([]byte(tc.request), stateAfterTrigger, compactionOutput, true)
+		if errMsg != nil {
+			t.Fatalf("normalize compact replay: %v", errMsg.Error)
 		}
+		var ids []string
+		for _, item := range ojson.GetBytesNoCopy(replay, "input").Array() {
+			ids = append(ids, item.Get("id").String())
+		}
+		if !slices.Equal(ids, tc.wantIDs) {
+			t.Errorf("replay ids = %q, want %q: %s", ids, tc.wantIDs, replay)
+		}
+	}
+}
+
+func TestNormalizeSubsequentRequestResponsesLiteFullCreateReplacesTranscript(t *testing.T) {
+	lastRequest := []byte(`{"model":"gpt-5.6-sol","stream":true,"input":[
+		{"type":"message","role":"user","id":"msg-old","content":"old branch"}
+	]}`)
+	lastResponseOutput := []byte(`[
+		{"type":"message","role":"assistant","id":"out-old","content":"old response"}
+	]`)
+	raw := []byte(`{
+		"type":"response.create",
+		"model":"gpt-5.6-sol",
+		"input":[
+			{"type":"additional_tools","role":"developer","tools":[]},
+			{"type":"message","role":"user","id":"msg-new","content":"edited branch"}
+		],
+		"tool_choice":"auto",
+		"parallel_tool_calls":false,
+		"store":false,
+		"stream":true,
+		"include":[],
+		"client_metadata":{
+			"x-codex-installation-id":"install-1",
+			"x-codex-window-id":"thread-1:1",
+			"ws_request_header_x_openai_internal_codex_responses_lite":"true"
+		}
+	}`)
+
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
+	if errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	input := ojson.GetBytes(normalized, "input").Array()
+	if len(input) != 2 {
+		t.Fatalf("input len = %d, want 2 responses-lite replacement items: %s", len(input), normalized)
+	}
+	if input[0].Get("type").String() != "additional_tools" || input[1].Get("id").String() != "msg-new" {
+		t.Fatalf("unexpected responses-lite replacement input: %s", normalized)
 	}
 }
 
@@ -7470,7 +10061,7 @@ func TestNormalizeSubsequentRequestIncrementalInputStillMerges(t *testing.T) {
 		{"type":"function_call_output","call_id":"call-1","id":"fco-1","output":"done"}
 	]}`)
 
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -7491,8 +10082,6 @@ func TestNormalizeSubsequentRequestIncrementalInputStillMerges(t *testing.T) {
 }
 
 func TestNormalizeSubsequentRequestAssistantInputTriggersTranscriptReplacement(t *testing.T) {
-	// After dev's shouldReplaceWebsocketTranscript, assistant messages in input
-	// trigger transcript replacement (no merge with prior state).
 	lastRequest := []byte(`{"model":"gpt-5.4","stream":true,"input":[
 		{"type":"message","role":"user","id":"msg-1","content":"hello"}
 	]}`)
@@ -7504,7 +10093,7 @@ func TestNormalizeSubsequentRequestAssistantInputTriggersTranscriptReplacement(t
 		{"type":"message","role":"assistant","id":"msg-3","content":"patched assistant turn"}
 	]}`)
 
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, true)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -7704,6 +10293,7 @@ type blockingWebsocketWriteConn struct {
 	net.Conn
 	blockWrites atomic.Bool
 	writeBlock  chan struct{}
+	resume      chan struct{}
 	closed      chan struct{}
 	closeOnce   sync.Once
 }
@@ -7712,6 +10302,7 @@ func newBlockingWebsocketWriteConn(conn net.Conn) *blockingWebsocketWriteConn {
 	return &blockingWebsocketWriteConn{
 		Conn:       conn,
 		writeBlock: make(chan struct{}, 1),
+		resume:     make(chan struct{}),
 		closed:     make(chan struct{}),
 	}
 }
@@ -7722,8 +10313,11 @@ func (c *blockingWebsocketWriteConn) Write(b []byte) (int, error) {
 		case c.writeBlock <- struct{}{}:
 		default:
 		}
-		<-c.closed
-		return 0, net.ErrClosed
+		select {
+		case <-c.closed:
+			return 0, net.ErrClosed
+		case <-c.resume:
+		}
 	}
 	return c.Conn.Write(b)
 }
@@ -7889,7 +10483,7 @@ func TestResponsesWebsocketKeepAliveUpdatesInterval(t *testing.T) {
 		pings := 0
 		done := make(chan error, 1)
 		go func() {
-			done <- runResponsesWebsocketKeepAlive(ctx, intervals, func() error {
+			done <- runResponsesWebsocketKeepAlive(ctx, intervals, func() bool { return true }, func() error {
 				pings++
 				return nil
 			})
@@ -7940,10 +10534,10 @@ func TestForwardResponsesWebsocketPreservesPingFailureCause(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil).WithContext(requestCtx)
 
 	var canceledWith error
-	_, _, _, _, err := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+	_, _, _, err := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 		c, nil, func(args ...interface{}) {
 			canceledWith, _ = args[0].(error)
-		}, nil, nil, nil, "ping-write-failure",
+		}, nil, nil, nil, newInMemoryWebsocketTimelineLog(), "ping-write-failure",
 	)
 	if !errors.Is(err, net.ErrClosed) || !errors.Is(canceledWith, net.ErrClosed) {
 		t.Fatalf("forward error = %v, cancellation cause = %v, want closed connection", err, canceledWith)
@@ -7964,7 +10558,7 @@ func TestResponsesWebsocketKeepAliveCancelsOnPingFailure(t *testing.T) {
 		defer cancel(nil)
 		intervals := make(chan time.Duration, 1)
 		intervals <- 10 * time.Millisecond
-		newResponsesWebsocketWriter(conn).keepAlive(ctx, cancel, intervals)
+		newResponsesWebsocketWriter(conn).keepAlive(ctx, cancel, intervals, func() bool { return true })
 		serverErr <- context.Cause(ctx)
 	}))
 	defer server.Close()
@@ -8244,12 +10838,13 @@ func TestForwardResponsesWebsocketPrefersBufferedErrorOverClosedData(t *testing.
 			errCh <- want
 			close(errCh)
 			close(data)
-			_, _, _, errMsg, errForward := h.forwardResponsesWebsocket(
+			_, errMsg, _, errForward := h.forwardResponsesWebsocket(
 				ctx,
 				newResponsesWebsocketWriter(nil),
 				func(...interface{}) {},
 				data,
 				errCh,
+				nil,
 				nil,
 				"session-1",
 				responsesWebsocketForwardOptions{
@@ -8264,356 +10859,308 @@ func TestForwardResponsesWebsocketPrefersBufferedErrorOverClosedData(t *testing.
 	}
 }
 
+func appendWebsocketTimelineEvent(builder *strings.Builder, eventType string, payload []byte, timestamp time.Time) {
+	if builder == nil {
+		return
+	}
+	writeWebsocketTimelineBuilder(builder, formatWebsocketTimelineEvent(eventType, payload, timestamp))
+}
+
 func TestForwardResponsesWebsocketDuplexErrorClassificationAfterResponseCreated(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	const createdFrame = `{"type":"response.created","response":{"id":"r-quota"}}`
 
-	t.Run("quota_and_cooldown_consult_replay_guard_when_suppressed", func(t *testing.T) {
-		for _, tc := range []struct {
-			name       string
-			errorFrame string
-		}{
-			{
-				name:       "usage_limit_reached",
-				errorFrame: `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"exhausted"}}`,
-			},
-			{
-				name:       "model_cooldown",
-				errorFrame: `{"type":"error","status":429,"error":{"code":"model_cooldown","message":"cooling down"}}`,
-			},
-			{
-				name:       "subscription_sharing_usage_limit_exceeded_status_400",
-				errorFrame: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}}`,
-			},
-			{
-				name:       "subscription_sharing_usage_limit_exceeded_no_status",
-				errorFrame: `{"type":"error","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"},"sequence_number":3}`,
-			},
-			{
-				name:       "subscription_sharing_usage_limit_exceeded_response_failed",
-				errorFrame: `{"type":"response.failed","response":{"id":"r-1","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}},"sequence_number":3}`,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				var suppressCalls atomic.Int32
-				var cancelCalls atomic.Int32
-				serverErrCh := make(chan error, 1)
+	for _, tc := range []struct {
+		name       string
+		errorFrame string
+		wantField  string
+		wantValue  string
+	}{
+		{
+			name:       "usage_limit_reached",
+			errorFrame: `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"exhausted"}}`,
+			wantField:  "error.type",
+			wantValue:  "usage_limit_reached",
+		},
+		{
+			name:       "model_cooldown",
+			errorFrame: `{"type":"error","status":429,"error":{"code":"model_cooldown","message":"cooling down"}}`,
+			wantField:  "error.code",
+			wantValue:  "model_cooldown",
+		},
+		{
+			name:       "subscription_sharing_usage_limit_exceeded_status_400",
+			errorFrame: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}}`,
+			wantField:  "error.code",
+			wantValue:  "subscription_sharing_usage_limit_exceeded",
+		},
+		{
+			name:       "subscription_sharing_usage_limit_exceeded_no_status",
+			errorFrame: `{"type":"error","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"},"sequence_number":3}`,
+			wantField:  "error.code",
+			wantValue:  "subscription_sharing_usage_limit_exceeded",
+		},
+		{
+			name:       "subscription_sharing_usage_limit_exceeded_response_failed",
+			errorFrame: `{"type":"response.failed","response":{"id":"r-1","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}},"sequence_number":3}`,
+			wantField:  "response.error.code",
+			wantValue:  "subscription_sharing_usage_limit_exceeded",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var suppressCalls atomic.Int32
+			var cancelCalls atomic.Int32
+			serverErrCh := make(chan error, 1)
 
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
-					if err != nil {
-						serverErrCh <- err
-						return
-					}
-					defer func() { _ = conn.Close() }()
-
-					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-					ctx.Request = r
-
-					data := make(chan []byte, 2)
-					errCh := make(chan *interfaces.ErrorMessage)
-					data <- []byte(createdFrame)
-					data <- []byte(tc.errorFrame)
-					close(data)
-					close(errCh)
-
-					_, _, _, errMsg, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
-						ctx,
-						newResponsesWebsocketWriter(conn),
-						func(...interface{}) { cancelCalls.Add(1) },
-						data,
-						errCh,
-						newInMemoryWebsocketTimelineLog(),
-						"session-duplex-quota",
-						responsesWebsocketForwardOptions{
-							duplexStream: func() bool { return true },
-							suppressError: func(msg *interfaces.ErrorMessage) bool {
-								suppressCalls.Add(1)
-								return msg != nil && isResponsesWebsocketQuotaOrCooldownError(msg.Error)
-							},
-						},
-					)
-					if errForward != nil {
-						serverErrCh <- fmt.Errorf("expected nil errForward when suppressed, got %v", errForward)
-						return
-					}
-					if errMsg == nil {
-						serverErrCh <- errors.New("expected non-nil errMsg when suppressed")
-						return
-					}
-					serverErrCh <- nil
-				}))
-				defer server.Close()
-
-				wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-				conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
 				if err != nil {
-					t.Fatalf("dial websocket: %v", err)
+					serverErrCh <- err
+					return
 				}
 				defer func() { _ = conn.Close() }()
-				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 
-				_, frame1, errRead1 := conn.ReadMessage()
-				if errRead1 != nil {
-					t.Fatalf("read response.created: %v", errRead1)
-				}
-				if got := ojson.GetBytesNoCopy(frame1, "type").String(); got != "response.created" {
-					t.Fatalf("frame1 type = %q, want response.created: %s", got, frame1)
-				}
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = r
 
-				if _, frame2, errRead2 := conn.ReadMessage(); errRead2 == nil {
-					t.Fatalf("expected suppressed quota frame not to be forwarded, got: %s", frame2)
-				}
+				data := make(chan []byte, 2)
+				errCh := make(chan *interfaces.ErrorMessage)
+				data <- []byte(createdFrame)
+				data <- []byte(tc.errorFrame)
+				close(data)
+				close(errCh)
 
-				if errServer := <-serverErrCh; errServer != nil {
-					t.Fatalf("server error: %v", errServer)
-				}
-				if got := suppressCalls.Load(); got != 1 {
-					t.Fatalf("suppressError calls = %d, want 1", got)
-				}
-				if got := cancelCalls.Load(); got != 1 {
-					t.Fatalf("cancel calls = %d, want 1", got)
-				}
-			})
-		}
-	})
-
-	t.Run("quota_and_cooldown_emit_terminal_error_when_not_suppressed", func(t *testing.T) {
-		for _, tc := range []struct {
-			name       string
-			errorFrame string
-			wantField  string
-			wantValue  string
-		}{
-			{
-				name:       "usage_limit_reached",
-				errorFrame: `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"exhausted"}}`,
-				wantField:  "error.type",
-				wantValue:  "usage_limit_reached",
-			},
-			{
-				name:       "model_cooldown",
-				errorFrame: `{"type":"error","status":429,"error":{"code":"model_cooldown","message":"cooling down"}}`,
-				wantField:  "error.code",
-				wantValue:  "model_cooldown",
-			},
-			{
-				name:       "subscription_sharing_usage_limit_exceeded_status_400",
-				errorFrame: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}}`,
-				wantField:  "error.code",
-				wantValue:  "subscription_sharing_usage_limit_exceeded",
-			},
-			{
-				name:       "subscription_sharing_usage_limit_exceeded_no_status",
-				errorFrame: `{"type":"error","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"},"sequence_number":3}`,
-				wantField:  "error.code",
-				wantValue:  "subscription_sharing_usage_limit_exceeded",
-			},
-			{
-				name:       "subscription_sharing_usage_limit_exceeded_response_failed",
-				errorFrame: `{"type":"response.failed","response":{"id":"r-1","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"limit reached"}},"sequence_number":3}`,
-				wantField:  "error.code",
-				wantValue:  "subscription_sharing_usage_limit_exceeded",
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				var suppressCalls atomic.Int32
-				var cancelCalls atomic.Int32
-				serverErrCh := make(chan error, 1)
-
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
-					if err != nil {
-						serverErrCh <- err
-						return
-					}
-					defer func() { _ = conn.Close() }()
-
-					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-					ctx.Request = r
-
-					data := make(chan []byte, 2)
-					errCh := make(chan *interfaces.ErrorMessage)
-					data <- []byte(createdFrame)
-					data <- []byte(tc.errorFrame)
-					close(data)
-					close(errCh)
-
-					_, _, _, errMsg, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
-						ctx,
-						newResponsesWebsocketWriter(conn),
-						func(...interface{}) { cancelCalls.Add(1) },
-						data,
-						errCh,
-						newInMemoryWebsocketTimelineLog(),
-						"session-duplex-terminal",
-						responsesWebsocketForwardOptions{
-							duplexStream: func() bool { return true },
-							suppressError: func(*interfaces.ErrorMessage) bool {
-								suppressCalls.Add(1)
-								return false
-							},
+				_, errMsg, _, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+					ctx,
+					newResponsesWebsocketWriter(conn),
+					func(...interface{}) { cancelCalls.Add(1) },
+					data,
+					errCh,
+					nil,
+					newInMemoryWebsocketTimelineLog(),
+					"session-duplex-terminal",
+					responsesWebsocketForwardOptions{
+						duplexStream: func() bool { return true },
+						suppressError: func(*interfaces.ErrorMessage) bool {
+							suppressCalls.Add(1)
+							return true
 						},
-					)
-					if !errors.Is(errForward, websocket.ErrCloseSent) {
-						serverErrCh <- fmt.Errorf("errForward = %v, want websocket.ErrCloseSent", errForward)
-						return
-					}
-					if errMsg == nil || errMsg.StatusCode != http.StatusTooManyRequests {
-						serverErrCh <- fmt.Errorf("errMsg = %+v, want status 429", errMsg)
-						return
-					}
-					serverErrCh <- nil
-				}))
-				defer server.Close()
+					},
+				)
+				if !errors.Is(errForward, websocket.ErrCloseSent) {
+					serverErrCh <- fmt.Errorf("errForward = %v, want websocket.ErrCloseSent", errForward)
+					return
+				}
+				if errMsg == nil || errMsg.StatusCode != http.StatusTooManyRequests {
+					serverErrCh <- fmt.Errorf("errMsg = %+v, want status 429", errMsg)
+					return
+				}
+				serverErrCh <- nil
+			}))
+			defer server.Close()
 
-				wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-				conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-				if err != nil {
-					t.Fatalf("dial websocket: %v", err)
-				}
-				defer func() { _ = conn.Close() }()
-				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+			conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			if err != nil {
+				t.Fatalf("dial websocket: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 
-				_, frame1, errRead1 := conn.ReadMessage()
-				if errRead1 != nil {
-					t.Fatalf("read response.created: %v", errRead1)
-				}
-				if got := ojson.GetBytesNoCopy(frame1, "type").String(); got != "response.created" {
-					t.Fatalf("frame1 type = %q, want response.created: %s", got, frame1)
-				}
+			_, frame1, errRead1 := conn.ReadMessage()
+			if errRead1 != nil {
+				t.Fatalf("read response.created: %v", errRead1)
+			}
+			if got := ojson.GetBytesNoCopy(frame1, "type").String(); got != "response.created" {
+				t.Fatalf("frame1 type = %q, want response.created: %s", got, frame1)
+			}
 
-				_, frame2, errRead2 := conn.ReadMessage()
-				if errRead2 != nil {
-					t.Fatalf("read terminal error frame: %v", errRead2)
-				}
-				if got := ojson.GetBytesNoCopy(frame2, "type").String(); got != wsEventTypeError {
-					t.Fatalf("frame2 type = %q, want %q: %s", got, wsEventTypeError, frame2)
-				}
-				if ojson.GetBytesNoCopy(frame2, "response").Exists() {
-					t.Fatalf("frame2 should promote response.error instead of keeping response wrapper: %s", frame2)
-				}
-				if got := ojson.GetBytesNoCopy(frame2, tc.wantField).String(); got != tc.wantValue {
-					t.Fatalf("frame2 %s = %q, want %q: %s", tc.wantField, got, tc.wantValue, frame2)
-				}
-				if got := ojson.GetBytesNoCopy(frame2, "status").Int(); got != http.StatusTooManyRequests {
-					t.Fatalf("frame2 status = %d, want 429: %s", got, frame2)
-				}
+			_, frame2, errRead2 := conn.ReadMessage()
+			if errRead2 != nil {
+				t.Fatalf("read terminal error frame: %v", errRead2)
+			}
+			if got, want := ojson.GetBytesNoCopy(frame2, "type").String(), ojson.Get(tc.errorFrame, "type").String(); got != want {
+				t.Fatalf("frame2 type = %q, want %q: %s", got, want, frame2)
+			}
+			if got := ojson.GetBytesNoCopy(frame2, tc.wantField).String(); got != tc.wantValue {
+				t.Fatalf("frame2 %s = %q, want %q: %s", tc.wantField, got, tc.wantValue, frame2)
+			}
+			if got := ojson.GetBytesNoCopy(frame2, "status").Int(); got != http.StatusTooManyRequests {
+				t.Fatalf("frame2 status = %d, want 429: %s", got, frame2)
+			}
 
-				if _, extraFrame, errRead3 := conn.ReadMessage(); errRead3 == nil {
-					t.Fatalf("expected socket close after terminal quota frame, got: %s", extraFrame)
-				}
+			if _, extraFrame, errRead3 := conn.ReadMessage(); errRead3 == nil {
+				t.Fatalf("expected socket close after terminal quota frame, got: %s", extraFrame)
+			}
 
-				if errServer := <-serverErrCh; errServer != nil {
-					t.Fatalf("server error: %v", errServer)
-				}
-				if got := suppressCalls.Load(); got != 1 {
-					t.Fatalf("suppressError calls = %d, want 1", got)
-				}
-				if got := cancelCalls.Load(); got != 1 {
-					t.Fatalf("cancel calls = %d, want 1", got)
-				}
-			})
-		}
+			if errServer := <-serverErrCh; errServer != nil {
+				t.Fatalf("server error: %v", errServer)
+			}
+			if got := suppressCalls.Load(); got != 0 {
+				t.Fatalf("suppressError calls = %d, want 0", got)
+			}
+			if got := cancelCalls.Load(); got != 1 {
+				t.Fatalf("cancel calls = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestResponsesWebsocketTurn1PrewarmForwardsToCodexWebsocketUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	executor := &websocketDirectCaptureExecutor{provider: "codex"}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{
+		ID:         "auth-codex-ws-prewarm",
+		Provider:   "codex",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"websockets": "true"},
+	}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("Register auth: %v", err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "gpt-5-codex"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
 	})
 
-	t.Run("request_and_client_rate_limit_errors_stay_on_duplex_path", func(t *testing.T) {
-		for _, tc := range []struct {
-			name       string
-			errorFrame string
-		}{
-			{
-				name:       "rate_limit_exceeded",
-				errorFrame: `{"type":"error","status":429,"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"rate limit exceeded"}}`,
-			},
-			{
-				name:       "invalid_request_error",
-				errorFrame: `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"bad request"}}`,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				var suppressCalls atomic.Int32
-				serverErrCh := make(chan error, 1)
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
 
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
-					if err != nil {
-						serverErrCh <- err
-						return
-					}
-					defer func() { _ = conn.Close() }()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
 
-					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-					ctx.Request = r
+	prewarm := []byte(`{"type":"response.create","model":"gpt-5-codex","generate":false,"input":[{"type":"message","role":"user","content":"warmup"}]}`)
+	if errWrite := conn.WriteMessage(websocket.TextMessage, prewarm); errWrite != nil {
+		t.Fatalf("write prewarm: %v", errWrite)
+	}
+	_, msg, errRead := readResponsesWebsocketTestMessage(t, conn)
+	if errRead != nil {
+		t.Fatalf("read prewarm response: %v", errRead)
+	}
+	if got := ojson.GetBytesNoCopy(msg, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("response type = %q, want %q: %s", got, wsEventTypeCompleted, msg)
+	}
+	payloads := executor.Payloads()
+	if len(payloads) != 1 {
+		t.Fatalf("upstream received %d payloads, want 1 (Turn 1 prewarm must reach Codex WS upstream)", len(payloads))
+	}
+	if ojson.GetBytesNoCopy(payloads[0], "generate").Exists() && ojson.GetBytesNoCopy(payloads[0], "generate").Bool() {
+		t.Fatalf("upstream payload unexpectedly flipped generate=true: %s", payloads[0])
+	}
+}
 
-					data := make(chan []byte, 4)
-					errCh := make(chan *interfaces.ErrorMessage)
-					data <- []byte(createdFrame)
-					data <- []byte(tc.errorFrame)
-					data <- []byte(`{"type":"response.created","response":{"id":"r-recovered"}}`)
-					data <- []byte(`{"type":"response.completed","response":{"id":"r-recovered","output":[]}}`)
-					close(data)
-					close(errCh)
+func TestResponsesWebsocketHomeTurn1CompactedTranscriptDispatchesToHome(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 
-					_, completedID, _, errMsg, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
-						ctx,
-						newResponsesWebsocketWriter(conn),
-						func(...interface{}) {},
-						data,
-						errCh,
-						newInMemoryWebsocketTimelineLog(),
-						"session-duplex-preserved",
-						responsesWebsocketForwardOptions{
-							duplexStream: func() bool { return true },
-							suppressError: func(*interfaces.ErrorMessage) bool {
-								suppressCalls.Add(1)
-								return true
-							},
-						},
-					)
-					if !errors.Is(errForward, websocket.ErrCloseSent) {
-						serverErrCh <- fmt.Errorf("errForward = %v, want websocket.ErrCloseSent", errForward)
-						return
-					}
-					if errMsg != nil {
-						serverErrCh <- fmt.Errorf("errMsg = %v, want nil", errMsg)
-						return
-					}
-					if completedID != "r-recovered" {
-						serverErrCh <- fmt.Errorf("completedID = %q, want r-recovered", completedID)
-						return
-					}
-					serverErrCh <- nil
-				}))
-				defer server.Close()
+	const modelName = "home-turn1-compact-model"
+	dispatcher := &homeResponsesWebsocketDispatcher{}
+	codexExecutor := &homeResponsesWebsocketExecutor{}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+	manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
+	manager.RegisterExecutor(codexExecutor)
 
-				wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-				conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-				if err != nil {
-					t.Fatalf("dial websocket: %v", err)
-				}
-				defer func() { _ = conn.Close() }()
-				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	router := gin.New()
+	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
 
-				wantTypes := []string{"response.created", "error", "response.created", "response.completed"}
-				for idx, wantType := range wantTypes {
-					_, frame, errRead := conn.ReadMessage()
-					if errRead != nil {
-						t.Fatalf("read frame %d (%s): %v", idx, wantType, errRead)
-					}
-					if got := ojson.GetBytesNoCopy(frame, "type").String(); got != wantType {
-						t.Fatalf("frame %d type = %q, want %q: %s", idx, got, wantType, frame)
-					}
-				}
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
 
-				if errServer := <-serverErrCh; errServer != nil {
-					t.Fatalf("server error: %v", errServer)
-				}
-				if got := suppressCalls.Load(); got != 0 {
-					t.Fatalf("suppressError calls = %d, want 0", got)
-				}
-			})
+	resumedCompact := []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"compaction","encrypted_content":"summary-1"},{"type":"message","role":"user","content":"continue"}]}`, modelName))
+	if errWrite := conn.WriteMessage(websocket.TextMessage, resumedCompact); errWrite != nil {
+		t.Fatalf("write resumed compact request: %v", errWrite)
+	}
+	_, msg, errRead := readResponsesWebsocketTestMessage(t, conn)
+	if errRead != nil {
+		t.Fatalf("read resumed compact response: %v", errRead)
+	}
+	if got := ojson.GetBytesNoCopy(msg, "type").String(); got != wsEventTypeCompleted {
+		t.Fatalf("Home Turn 1 compacted transcript response type = %q, want %q: %s", got, wsEventTypeCompleted, msg)
+	}
+	if got := codexExecutor.calls.Load(); got != 1 {
+		t.Fatalf("Home executor calls = %d, want 1", got)
+	}
+}
+
+func TestForwardResponsesWebsocketSilentDisconnectDoesNotLeakTurnStateMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, errUpgrade := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			serverErrCh <- errUpgrade
+			return
 		}
-	})
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+
+		data := make(chan []byte)
+		errCh := make(chan *interfaces.ErrorMessage, 1)
+		errCh <- &interfaces.ErrorMessage{
+			StatusCode: http.StatusBadGateway,
+			Error:      errors.New("upstream websocket disconnected before output"),
+		}
+		close(data)
+		close(errCh)
+
+		upstreamHeaders := http.Header{}
+		upstreamHeaders.Set(wsTurnStateHeader, "turn-state-should-not-leak")
+		_, errMsg, _, errForward := h.forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			upstreamHeaders,
+			newInMemoryWebsocketTimelineLog(),
+			"session-silent-disconnect",
+		)
+		if !errors.Is(errForward, websocket.ErrCloseSent) {
+			serverErrCh <- fmt.Errorf("errForward = %v, want websocket.ErrCloseSent", errForward)
+			return
+		}
+		if errMsg == nil {
+			serverErrCh <- errors.New("expected error message on silent disconnect")
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, errDial := websocket.DefaultDialer.Dial(wsURL, http.Header{"User-Agent": []string{"codex_cli_rs/1.0"}})
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_, frame, errRead := readResponsesWebsocketTestMessage(t, conn)
+	if errRead == nil {
+		t.Fatalf("silent disconnect must close socket without leaking metadata or error frame, got: %s", frame)
+	}
+	if errServer := receiveResponsesWebsocketTestError(t, serverErrCh); errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,19 +23,47 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
-var benchmarkBuildCodexWebsocketRequestBodyOutput []byte
+var benchmarkFrameCodexWebsocketRequestBodyOutput []byte
 
-func TestBuildCodexWebsocketRequestBodyPreservesPreviousResponseID(t *testing.T) {
-	body := []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-1"}]}`)
+type websocketReadDeadlineConn struct {
+	net.Conn
 
-	wsReqBody := buildCodexWebsocketRequestBody(body)
+	mu            sync.Mutex
+	deadline      time.Time
+	deadlineCalls int
+}
+
+func (c *websocketReadDeadlineConn) SetReadDeadline(deadline time.Time) error {
+	if err := c.Conn.SetReadDeadline(deadline); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.deadline = deadline
+	c.deadlineCalls++
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *websocketReadDeadlineConn) readDeadline() (time.Time, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline, c.deadlineCalls
+}
+
+func TestFrameCodexWebsocketRequestBodyPreservesBusinessPayload(t *testing.T) {
+	configuredID := "msg_" + strings.Repeat("a", 65)
+	body := []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"` + configuredID + `"}]}`)
+
+	wsReqBody := frameCodexWebsocketRequestBody(body)
 
 	if got := ojson.GetBytes(wsReqBody, "type").String(); got != "response.create" {
 		t.Fatalf("type = %s, want response.create", got)
@@ -42,42 +71,146 @@ func TestBuildCodexWebsocketRequestBodyPreservesPreviousResponseID(t *testing.T)
 	if got := ojson.GetBytes(wsReqBody, "previous_response_id").String(); got != "resp-1" {
 		t.Fatalf("previous_response_id = %s, want resp-1", got)
 	}
-	if ojson.GetBytes(wsReqBody, "input.0.id").String() != "msg-1" {
-		t.Fatalf("input item id mismatch")
-	}
-	if got := ojson.GetBytes(wsReqBody, "type").String(); got == "response.append" {
-		t.Fatalf("unexpected websocket request type: %s", got)
+	if got := ojson.GetBytes(wsReqBody, "input.0.id").String(); got != configuredID {
+		t.Fatalf("input item id = %q, want configured value %q", got, configuredID)
 	}
 }
 
-func BenchmarkBuildCodexWebsocketRequestBodyLargePayload(b *testing.B) {
+func BenchmarkFrameCodexWebsocketRequestBodyLargePayload(b *testing.B) {
 	body := []byte(`{"model":"gpt-5.6","input":[{"type":"message","id":"msg_1","role":"user","content":"` + strings.Repeat("x", 8<<20) + `"}]}`)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(body)))
 	b.ResetTimer()
 	for b.Loop() {
-		benchmarkBuildCodexWebsocketRequestBodyOutput = buildCodexWebsocketRequestBody(body)
+		benchmarkFrameCodexWebsocketRequestBodyOutput = frameCodexWebsocketRequestBody(body)
 	}
 }
 
-func TestBuildCodexWebsocketRequestBodySanitizesOverlongInputItemIDs(t *testing.T) {
-	longReasoningItemID := "rs_" + strings.Repeat("a", 64)
+func TestCodexWebsocketRequestRenewsReadDeadlineAfterWrite(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	serverErr := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			serverErr <- errUpgrade
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _, errRead := conn.ReadMessage()
+		serverErr <- errRead
+	}))
+	defer server.Close()
+
+	var trackedConn *websocketReadDeadlineConn
+	dialer := websocket.Dialer{
+		NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, errDial := (&net.Dialer{}).DialContext(ctx, network, address)
+			if errDial != nil {
+				return nil, errDial
+			}
+			trackedConn = &websocketReadDeadlineConn{Conn: conn}
+			return trackedConn, nil
+		},
+	}
+	conn, _, errDial := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
+
+	staleDeadline := time.Now().Add(time.Second)
+	if errDeadline := trackedConn.SetReadDeadline(staleDeadline); errDeadline != nil {
+		t.Fatalf("set stale read deadline: %v", errDeadline)
+	}
+	payload := []byte(`{"type":"response.create","input":"` + strings.Repeat("x", codexWebsocketWriteChunkSize) + `"}`)
+	if errWrite := writeCodexWebsocketMessage(&codexWebsocketSession{conn: conn}, conn, payload); errWrite != nil {
+		t.Fatalf("write websocket request: %v", errWrite)
+	}
+	renewedDeadline, deadlineCalls := trackedConn.readDeadline()
+	if deadlineCalls < 3 {
+		t.Fatalf("read deadline calls = %d, want stale, pre-write, and post-write deadlines", deadlineCalls)
+	}
+	if !renewedDeadline.After(staleDeadline) {
+		t.Fatalf("read deadline = %v, want after stale deadline %v", renewedDeadline, staleDeadline)
+	}
+	if errRead := <-serverErr; errRead != nil {
+		t.Fatalf("read websocket request: %v", errRead)
+	}
+}
+
+func TestCodexWebsocketPongUsesIndependentControlWrite(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	pongs := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			t.Errorf("upgrade websocket: %v", errUpgrade)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		conn.SetPongHandler(func(payload string) error {
+			pongs <- payload
+			return nil
+		})
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer server.Close()
+
+	conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
+	sess := &codexWebsocketSession{}
+	sess.configureConn(conn)
+
+	// A pending data write can hold the session lock while the reader handles a ping.
+	sess.writeMu.Lock()
+	defer sess.writeMu.Unlock()
+	pongWritten := make(chan error, 1)
+	go func() { pongWritten <- conn.PingHandler()("probe") }()
+	select {
+	case errWrite := <-pongWritten:
+		if errWrite != nil {
+			t.Fatalf("write pong: %v", errWrite)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pong handler waited on the session data-write lock")
+	}
+	select {
+	case payload := <-pongs:
+		if payload != "probe" {
+			t.Fatalf("pong payload = %q, want probe", payload)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer did not receive pong")
+	}
+}
+
+func TestPrepareCodexWebsocketStreamSanitizesOverlongInputItemIDs(t *testing.T) {
 	longCallItemID := strings.Repeat("grok-call-item-", 6)
 	longOutputItemID := strings.Repeat("grok-output-item-", 6)
-	body := []byte(`{"model":"gpt-5-codex","input":[{"type":"reasoning","id":"` + longReasoningItemID + `","encrypted_content":"gAAAA-encrypted","summary":[]},{"type":"function_call","id":"` + longCallItemID + `","call_id":"call-1","name":"lookup"},{"type":"function_call_output","id":"` + longOutputItemID + `","call_id":"call-1","output":"ok"},{"type":"message","id":"item_74ec40c883248ebb4885ec84"}]}`)
+	body := []byte(`{"model":"gpt-5-codex","input":[{"type":"function_call","id":"` + longCallItemID + `","call_id":"call-1","name":"lookup"},{"type":"function_call_output","id":"` + longOutputItemID + `","call_id":"call-1","output":"ok"},{"type":"message","id":"item_74ec40c883248ebb4885ec84"}]}`)
 
-	first := buildCodexWebsocketRequestBody(body)
-	second := buildCodexWebsocketRequestBody(body)
-
-	if input := ojson.GetBytes(first, "input").Array(); len(input) != 3 {
-		t.Fatalf("input length = %d, want 3: %s", len(input), first)
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test", "base_url": "https://example.invalid"}}
+	prepared, errPrepare := exec.prepareCodexWebsocketStream(t.Context(), auth,
+		cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: body},
+		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}, newEphemeralCodexWebsocketSession())
+	if errPrepare != nil {
+		t.Fatal(errPrepare)
 	}
-	if gotType := ojson.GetBytes(first, "input.0.type").String(); gotType != "function_call" {
-		t.Fatalf("input.0.type = %q, want function_call: %s", gotType, first)
+	preparedBody := prepared.clientBody
+
+	if input := ojson.GetBytes(preparedBody, "input").Array(); len(input) != 3 {
+		t.Fatalf("input length = %d, want 3: %s", len(input), preparedBody)
+	}
+	if gotType := ojson.GetBytes(preparedBody, "input.0.type").String(); gotType != "function_call" {
+		t.Fatalf("input.0.type = %q, want function_call: %s", gotType, preparedBody)
 	}
 
-	shortCallItemID := ojson.GetBytes(first, "input.0.id").String()
-	shortOutputItemID := ojson.GetBytes(first, "input.1.id").String()
+	shortCallItemID := ojson.GetBytes(preparedBody, "input.0.id").String()
+	shortOutputItemID := ojson.GetBytes(preparedBody, "input.1.id").String()
 	if len([]rune(shortCallItemID)) > 64 || shortCallItemID == longCallItemID {
 		t.Fatalf("input.0.id was not shortened to at most 64 characters: %q", shortCallItemID)
 	}
@@ -87,16 +220,13 @@ func TestBuildCodexWebsocketRequestBodySanitizesOverlongInputItemIDs(t *testing.
 	if shortCallItemID == shortOutputItemID {
 		t.Fatalf("distinct long IDs produced the same shortened ID: %q", shortCallItemID)
 	}
-	if got := ojson.GetBytes(second, "input.0.id").String(); got != shortCallItemID {
-		t.Fatalf("input item ID shortening is not deterministic: first=%q second=%q", shortCallItemID, got)
-	}
-	if got := ojson.GetBytes(first, "input.0.call_id").String(); got != "call-1" {
+	if got := ojson.GetBytes(preparedBody, "input.0.call_id").String(); got != "call-1" {
 		t.Fatalf("function call_id = %q, want call-1", got)
 	}
-	if got := ojson.GetBytes(first, "input.1.call_id").String(); got != "call-1" {
+	if got := ojson.GetBytes(preparedBody, "input.1.call_id").String(); got != "call-1" {
 		t.Fatalf("function call output call_id = %q, want call-1", got)
 	}
-	if got := ojson.GetBytes(first, "input.2.id").String(); got != "msg_item_74ec40c883248ebb4885ec84" {
+	if got := ojson.GetBytes(preparedBody, "input.2.id").String(); got != "msg_item_74ec40c883248ebb4885ec84" {
 		t.Fatalf("message input item ID was not normalized: %q", got)
 	}
 }
@@ -184,7 +314,11 @@ func TestClearCodexReasoningReplayOnWebsocketInvalidSignature(t *testing.T) {
 		t.Fatal("failed to seed websocket replay cache")
 	}
 	payload := []byte(`{"type":"error","status":400,"body":{"error":{"message":"Invalid signature in thinking block","type":"invalid_request_error","code":"invalid_request_error"}}}`)
-	if errClear := clearCodexReasoningReplayOnWebsocketError(context.Background(), scope, payload); errClear != nil {
+	failure, ok := parseCodexWebsocketTerminalFailure(payload, false)
+	if !ok {
+		t.Fatal("expected invalid signature error")
+	}
+	if errClear := failure.clearInvalidReasoningReplay(t.Context(), scope); errClear != nil {
 		t.Fatalf("clear websocket replay error: %v", errClear)
 	}
 	if _, ok := internalcache.GetCodexReasoningReplayItem(scope.modelName, scope.sessionKey); ok {
@@ -705,6 +839,7 @@ func TestCodexWebsocketsExecuteStreamPassesThroughUpstreamWebsocketPayloadForDow
 	capturedPayload := make(chan []byte, 1)
 	delta := []byte(`{"type":"response.output_text.delta","delta":"hello"}`)
 	completed := []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`)
+	wantCompleted := helps.EnsureResponsesUsageDetails(completed)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -730,11 +865,14 @@ func TestCodexWebsocketsExecuteStreamPassesThroughUpstreamWebsocketPayloadForDow
 	}))
 	defer server.Close()
 
-	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
-	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	exec := NewCodexWebsocketsExecutor(&config.Config{
+		SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll},
+		Routing:   config.RoutingConfig{SessionAffinity: true},
+	})
+	auth := &cliproxyauth.Auth{ID: "auth-ws-protocol-event", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
 	req := cliproxyexecutor.Request{
 		Model:   "gpt-5-codex",
-		Payload: []byte(`{"model":"prolite/gpt-5-codex","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"custom","name":"exec"}]},{"type":"message","role":"user","content":"hello"}],"parallel_tool_calls":true}`),
+		Payload: []byte(`{"model":"prolite/gpt-5-codex","prompt_cache_key":"response","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"custom","name":"exec"}]},{"type":"message","role":"user","content":"hello"}],"parallel_tool_calls":true}`),
 	}
 	opts := cliproxyexecutor.Options{
 		SourceFormat:   sdktranslator.FromString("openai-response"),
@@ -768,9 +906,36 @@ func TestCodexWebsocketsExecuteStreamPassesThroughUpstreamWebsocketPayloadForDow
 	}
 
 	select {
+	case chunk, ok := <-result.Chunks:
+		if !ok {
+			t.Fatal("stream closed before completion chunk")
+		}
+		if chunk.Err != nil {
+			t.Fatalf("completion chunk error = %v", chunk.Err)
+		}
+		if !bytes.Equal(bytes.TrimSpace(chunk.Payload), wantCompleted) {
+			t.Fatalf("completion chunk = %q, want normalized upstream websocket payload %q", chunk.Payload, wantCompleted)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for completion chunk")
+	}
+
+	select {
+	case _, ok := <-result.Chunks:
+		if ok {
+			t.Fatal("stream produced a chunk after completion")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream did not close after completion")
+	}
+
+	select {
 	case payload := <-capturedPayload:
 		if got := ojson.GetBytes(payload, "model").String(); got != "gpt-5-codex" {
 			t.Fatalf("upstream model = %s, want gpt-5-codex; payload=%s", got, payload)
+		}
+		if got := ojson.GetBytes(payload, "prompt_cache_key").String(); got != "response" {
+			t.Fatalf("upstream prompt_cache_key changed: %s", payload)
 		}
 		parallelToolCalls := ojson.GetBytes(payload, "parallel_tool_calls")
 		if !parallelToolCalls.Exists() || !parallelToolCalls.Bool() {
@@ -781,9 +946,10 @@ func TestCodexWebsocketsExecuteStreamPassesThroughUpstreamWebsocketPayloadForDow
 	}
 }
 
-func TestCodexWebsocketsExecuteStreamPropagatesUpstreamErrorForDownstreamWebsocket(t *testing.T) {
+func TestCodexWebsocketsExecuteStreamPreservesUpstreamErrors(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-	errorPayload := []byte(`{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached","message":"too many websockets"}}`)
+	const originalPromptCacheKey = "cache-type-error-1"
+	upstreamPromptCacheKeyCh := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -792,10 +958,18 @@ func TestCodexWebsocketsExecuteStreamPropagatesUpstreamErrorForDownstreamWebsock
 		}
 		defer func() { _ = conn.Close() }()
 
-		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		_, upstreamPayload, errRead := conn.ReadMessage()
+		if errRead != nil {
 			t.Errorf("read upstream websocket message: %v", errRead)
 			return
 		}
+		upstreamPromptCacheKey := strings.TrimSpace(ojson.GetBytes(upstreamPayload, "prompt_cache_key").String())
+		if upstreamPromptCacheKey != originalPromptCacheKey {
+			t.Errorf("upstream prompt_cache_key changed: %s", upstreamPayload)
+			return
+		}
+		upstreamPromptCacheKeyCh <- upstreamPromptCacheKey
+		errorPayload := []byte(fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","message":%q}}`, "upstream rejected "+upstreamPromptCacheKey))
 		if errWrite := conn.WriteMessage(websocket.TextMessage, errorPayload); errWrite != nil {
 			t.Errorf("write error websocket message: %v", errWrite)
 			return
@@ -803,11 +977,14 @@ func TestCodexWebsocketsExecuteStreamPropagatesUpstreamErrorForDownstreamWebsock
 	}))
 	defer server.Close()
 
-	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
-	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	exec := NewCodexWebsocketsExecutor(&config.Config{
+		SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll},
+		Routing:   config.RoutingConfig{SessionAffinity: true},
+	})
+	auth := &cliproxyauth.Auth{ID: "auth-type-error-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
 	req := cliproxyexecutor.Request{
 		Model:   "gpt-5-codex",
-		Payload: []byte(`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":"hello"}]}`),
+		Payload: []byte(`{"model":"gpt-5-codex","prompt_cache_key":"cache-type-error-1","input":[{"type":"message","role":"user","content":"hello"}]}`),
 	}
 	opts := cliproxyexecutor.Options{
 		SourceFormat:   sdktranslator.FromString("openai-response"),
@@ -819,21 +996,33 @@ func TestCodexWebsocketsExecuteStreamPropagatesUpstreamErrorForDownstreamWebsock
 	if err != nil {
 		t.Fatalf("ExecuteStream() error = %v", err)
 	}
+	var upstreamPromptCacheKey string
+	select {
+	case upstreamPromptCacheKey = <-upstreamPromptCacheKeyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream prompt cache key")
+	}
 
 	select {
 	case chunk, ok := <-result.Chunks:
 		if !ok {
 			t.Fatal("stream closed before error chunk")
 		}
-		if len(bytes.TrimSpace(chunk.Payload)) != 0 {
-			t.Fatalf("error chunk payload = %q, want empty", chunk.Payload)
+		if chunk.Err != nil {
+			t.Fatalf("error chunk Err = %v, want nil", chunk.Err)
 		}
-		if chunk.Err == nil {
-			t.Fatal("error chunk Err = nil, want upstream error")
+		if !strings.Contains(string(chunk.Payload), originalPromptCacheKey) {
+			t.Fatalf("client payload lost upstream metadata: %s", chunk.Payload)
 		}
-		statusErr, ok := chunk.Err.(interface{ StatusCode() int })
+		if chunk.ResultErr == nil {
+			t.Fatal("error chunk ResultErr = nil")
+		}
+		if !strings.Contains(chunk.ResultErr.Error(), upstreamPromptCacheKey) {
+			t.Fatalf("accounting error lost upstream metadata: %v", chunk.ResultErr)
+		}
+		statusErr, ok := chunk.ResultErr.(interface{ StatusCode() int })
 		if !ok {
-			t.Fatalf("error type %T does not expose StatusCode", chunk.Err)
+			t.Fatalf("result error type %T does not expose StatusCode", chunk.ResultErr)
 		}
 		if got := statusErr.StatusCode(); got != http.StatusTooManyRequests {
 			t.Fatalf("status = %d, want %d", got, http.StatusTooManyRequests)
@@ -841,87 +1030,6 @@ func TestCodexWebsocketsExecuteStreamPropagatesUpstreamErrorForDownstreamWebsock
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for error stream chunk")
 	}
-}
-
-func TestSendTerminalWebsocketReadInvalidatesBeforeWaitingForCapacity(t *testing.T) {
-	terminalErr := &websocket.CloseError{Code: websocket.CloseMessageTooBig}
-
-	t.Run("available channel keeps fast path ordering", func(t *testing.T) {
-		ch := make(chan codexWebsocketRead, 1)
-		done := make(chan struct{})
-		invalidateCalls := 0
-		invalidated := sendTerminalWebsocketRead(ch, done, codexWebsocketRead{err: terminalErr}, func() {
-			invalidateCalls++
-		})
-		if invalidated {
-			t.Fatal("available channel should not invalidate before delivery")
-		}
-		if invalidateCalls != 0 {
-			t.Fatalf("invalidate calls = %d, want 0", invalidateCalls)
-		}
-		event := <-ch
-		if !errors.Is(event.err, terminalErr) {
-			t.Fatalf("terminal error = %v, want %v", event.err, terminalErr)
-		}
-	})
-
-	t.Run("full channel invalidates before waiting", func(t *testing.T) {
-		ch := make(chan codexWebsocketRead, 1)
-		ch <- codexWebsocketRead{payload: []byte("queued")}
-		done := make(chan struct{})
-		invalidateCalled := make(chan struct{})
-		result := make(chan bool, 1)
-
-		go func() {
-			result <- sendTerminalWebsocketRead(ch, done, codexWebsocketRead{err: terminalErr}, func() {
-				close(invalidateCalled)
-			})
-		}()
-
-		select {
-		case <-invalidateCalled:
-		case <-time.After(time.Second):
-			t.Fatal("invalidation did not happen before waiting for channel capacity")
-		}
-		select {
-		case <-result:
-			t.Fatal("terminal sender returned before capacity was released")
-		default:
-		}
-
-		<-ch
-		select {
-		case event := <-ch:
-			if !errors.Is(event.err, terminalErr) {
-				t.Fatalf("terminal error = %v, want %v", event.err, terminalErr)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for terminal read")
-		}
-		select {
-		case invalidated := <-result:
-			if !invalidated {
-				t.Fatal("full channel should report early invalidation")
-			}
-		case <-time.After(time.Second):
-			t.Fatal("terminal sender did not finish")
-		}
-	})
-
-	t.Run("full channel stops when invalidation cancels active read", func(t *testing.T) {
-		ch := make(chan codexWebsocketRead, 1)
-		ch <- codexWebsocketRead{payload: []byte("queued")}
-		done := make(chan struct{})
-		invalidated := sendTerminalWebsocketRead(ch, done, codexWebsocketRead{err: terminalErr}, func() {
-			close(done)
-		})
-		if !invalidated {
-			t.Fatal("full channel should report early invalidation")
-		}
-		if len(ch) != 1 {
-			t.Fatalf("channel length = %d, want queued payload only", len(ch))
-		}
-	})
 }
 
 func TestMapCodexWebsocketWriteErrorStopsRetryForMessageTooBig(t *testing.T) {
@@ -1033,6 +1141,518 @@ func TestCodexWebsocketsExecuteStreamMapsMessageTooBigClose(t *testing.T) {
 	}))
 	defer server.Close()
 
+	auth := &cliproxyauth.Auth{ID: "auth-message-too-big", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":"hello"}]}`),
+	}
+	for _, tc := range []struct {
+		name     string
+		session  bool
+		buffered bool
+	}{
+		{"ephemeral", false, false},
+		{"downstream_websocket", true, false},
+		{"downstream_bootstrap", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}}
+			cfg.Codex.StreamBootstrapBuffering = tc.buffered
+			exec := NewCodexWebsocketsExecutor(cfg)
+			ctx := t.Context()
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, ResponseFormat: sdktranslator.FormatOpenAIResponse}
+			if tc.session {
+				ctx = cliproxyexecutor.WithDownstreamWebsocket(ctx)
+				opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: t.Name()}
+				defer exec.CloseExecutionSession(t.Name())
+			}
+
+			result, err := exec.ExecuteStream(ctx, auth, req, opts)
+			if tc.buffered {
+				if result != nil {
+					t.Fatal("bootstrap rejection returned a stream")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("start stream: %v", err)
+				}
+				select {
+				case chunk := <-result.Chunks:
+					err = chunk.Err
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for message-too-big error")
+				}
+			}
+			var status cliproxyexecutor.StatusError
+			if !errors.As(err, &status) || status.StatusCode() != http.StatusRequestEntityTooLarge {
+				t.Fatalf("expected status 413, got %v", err)
+			}
+			if code := ojson.Get(err.Error(), "error.code").String(); code != "message_too_big" {
+				t.Fatalf("error code = %q, want message_too_big", code)
+			}
+			var scoped cliproxyexecutor.RequestScopedError
+			if !errors.As(err, &scoped) || !scoped.IsRequestScoped() {
+				t.Fatalf("expected a request-scoped error, got %T", err)
+			}
+			if cliproxyexecutor.IsUpstreamWebsocketReplayRequired(err) {
+				t.Fatal("message too big triggered transcript replay")
+			}
+		})
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamDoesNotNotifyDownstreamBeforeForwardingError(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	upstreamPromptCacheKeyCh := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		_, upstreamPayload, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Errorf("read upstream websocket message: %v", errRead)
+			return
+		}
+		upstreamPromptCacheKey := strings.TrimSpace(ojson.GetBytes(upstreamPayload, "prompt_cache_key").String())
+		if upstreamPromptCacheKey == "" {
+			t.Errorf("upstream prompt_cache_key is empty: %s", upstreamPayload)
+			return
+		}
+		upstreamPromptCacheKeyCh <- upstreamPromptCacheKey
+		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"codex.rate_limits","rate_limits":[]}`)); errWrite != nil {
+			t.Errorf("write rate limits websocket message: %v", errWrite)
+			return
+		}
+		errorPayload := []byte(`{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached","message":"upstream connection expired for ` + upstreamPromptCacheKey + `:0"}}`)
+		if errWrite := conn.WriteMessage(websocket.TextMessage, errorPayload); errWrite != nil {
+			t.Errorf("write error websocket message: %v", errWrite)
+			return
+		}
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{
+		SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll},
+		Routing:   config.RoutingConfig{SessionAffinity: true},
+		Codex:     config.CodexConfig{StreamBootstrapBuffering: true},
+	})
+	sessionID := "test-error-forward-session"
+	defer exec.CloseExecutionSession(sessionID)
+	disconnectCh := exec.UpstreamDisconnectChan(sessionID)
+	auth := &cliproxyauth.Auth{
+		ID:         "auth-error-forward",
+		Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL},
+	}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","prompt_cache_key":"cache-error-forward","input":[{"type":"message","role":"user","content":"hello"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FromString("openai-response"),
+		ResponseFormat: sdktranslator.FromString("openai-response"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+
+	result, err := exec.ExecuteStream(ctx, auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+	var upstreamPromptCacheKey string
+	select {
+	case upstreamPromptCacheKey = <-upstreamPromptCacheKeyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream prompt cache key")
+	}
+
+	select {
+	case chunk, ok := <-result.Chunks:
+		if !ok {
+			t.Fatal("stream closed before rate limits chunk")
+		}
+		if chunk.Err != nil || chunk.ResultErr != nil || ojson.GetBytes(chunk.Payload, "type").String() != "codex.rate_limits" {
+			t.Fatalf("rate limits chunk = payload %q err=%v result_err=%v", chunk.Payload, chunk.Err, chunk.ResultErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for rate limits stream chunk")
+	}
+
+	select {
+	case chunk, ok := <-result.Chunks:
+		if !ok {
+			t.Fatal("stream closed before error chunk")
+		}
+		if chunk.Err != nil {
+			t.Fatalf("error chunk Err = %v, want nil", chunk.Err)
+		}
+		if !strings.Contains(string(chunk.Payload), "cache-error-forward:0") {
+			t.Fatalf("client error payload lost upstream metadata: %s", chunk.Payload)
+		}
+		if chunk.ResultErr == nil {
+			t.Fatal("error chunk ResultErr = nil")
+		}
+		if !strings.Contains(chunk.ResultErr.Error(), upstreamPromptCacheKey) {
+			t.Fatalf("accounting error lost upstream metadata: %v", chunk.ResultErr)
+		}
+		var replayErr *cliproxyexecutor.WebsocketTranscriptReplayError
+		if !errors.As(chunk.ResultErr, &replayErr) || replayErr.Reason != "websocket_connection_limit_reached" {
+			t.Fatalf("result error = %v, want connection-limit replay signal", chunk.ResultErr)
+		}
+		if got := statusCodeFromTestError(t, replayErr.Cause); got != http.StatusTooManyRequests {
+			t.Fatalf("upstream error status = %d, want %d", got, http.StatusTooManyRequests)
+		}
+		if got := ojson.GetBytes(chunk.Payload, "status").Int(); got != http.StatusTooManyRequests {
+			t.Fatalf("downstream error status = %d, want %d", got, http.StatusTooManyRequests)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for error stream chunk")
+	}
+
+	// Wait for stream teardown (including deferred drop) before asserting disconnectCh is silent.
+	for range result.Chunks {
+	}
+	select {
+	case errDisconnect, ok := <-disconnectCh:
+		t.Fatalf("downstream disconnect notified before error forwarding completed: ok=%v err=%v", ok, errDisconnect)
+	default:
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamPassesThroughResponseFailedForDownstreamWebsocket(t *testing.T) {
+	previousLevel := log.GetLevel()
+	log.SetLevel(log.InfoLevel)
+	hook := logtest.NewLocal(log.StandardLogger())
+	t.Cleanup(func() {
+		hook.Reset()
+		log.SetLevel(previousLevel)
+	})
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	const originalPromptCacheKey = "cache-response-failed"
+	expectedFailedPayload := []byte(`{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"type":"server_error","message":"upstream failed for cache-response-failed:0"}}}`)
+	upstreamPromptCacheKeyCh := make(chan string, 1)
+	done := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		_, upstreamPayload, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Errorf("read upstream websocket message: %v", errRead)
+			return
+		}
+		upstreamPromptCacheKey := strings.TrimSpace(ojson.GetBytes(upstreamPayload, "prompt_cache_key").String())
+		if upstreamPromptCacheKey != originalPromptCacheKey {
+			t.Errorf("upstream prompt_cache_key changed: %s", upstreamPayload)
+			return
+		}
+		upstreamPromptCacheKeyCh <- upstreamPromptCacheKey
+		failedPayload := []byte(fmt.Sprintf(`{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"type":"server_error","message":%q}}}`, "upstream failed for "+upstreamPromptCacheKey+":0"))
+		if errWrite := conn.WriteMessage(websocket.TextMessage, failedPayload); errWrite != nil {
+			t.Errorf("write response.failed websocket message: %v", errWrite)
+			return
+		}
+		<-done
+	}))
+	defer server.Close()
+	defer close(done)
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{
+		SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll},
+		Routing:   config.RoutingConfig{SessionAffinity: true},
+		Codex:     config.CodexConfig{StreamBootstrapBuffering: true},
+	})
+	sessionID := "sess-response-failed-downstream"
+	defer exec.CloseExecutionSession(sessionID)
+	disconnectCh := exec.UpstreamDisconnectChan(sessionID)
+	if disconnectCh == nil {
+		t.Fatal("expected disconnect channel")
+	}
+
+	auth := &cliproxyauth.Auth{ID: "auth-response-failed", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","prompt_cache_key":"cache-response-failed","input":[{"type":"message","role":"user","content":"hello"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FromString("openai-response"),
+		ResponseFormat: sdktranslator.FromString("openai-response"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+
+	result, err := exec.ExecuteStream(ctx, auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+	var upstreamPromptCacheKey string
+	select {
+	case upstreamPromptCacheKey = <-upstreamPromptCacheKeyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream prompt cache key")
+	}
+
+	select {
+	case chunk, ok := <-result.Chunks:
+		if !ok {
+			t.Fatal("stream closed before response.failed chunk")
+		}
+		if chunk.Err != nil {
+			t.Fatalf("response.failed chunk error = %v", chunk.Err)
+		}
+		if !bytes.Equal(bytes.TrimSpace(chunk.Payload), expectedFailedPayload) {
+			t.Fatalf("response.failed chunk = %q, want %q", chunk.Payload, expectedFailedPayload)
+		}
+		if chunk.ResultErr == nil {
+			t.Fatal("response.failed chunk ResultErr = nil")
+		}
+		if statusErr, ok := chunk.ResultErr.(cliproxyexecutor.StatusError); !ok || statusErr.StatusCode() != http.StatusBadGateway {
+			t.Fatalf("response.failed result error = %v, want status %d", chunk.ResultErr, http.StatusBadGateway)
+		}
+		if !strings.Contains(chunk.ResultErr.Error(), upstreamPromptCacheKey) {
+			t.Fatalf("response.failed result error = %v, want upstream prompt cache key", chunk.ResultErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for response.failed chunk")
+	}
+
+	select {
+	case chunk, ok := <-result.Chunks:
+		if ok {
+			t.Fatalf("unexpected chunk after response.failed: payload=%q err=%v result_err=%v", chunk.Payload, chunk.Err, chunk.ResultErr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("stream did not close after response.failed")
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation = %d, want 1", got)
+	}
+	select {
+	case errRead, ok := <-disconnectCh:
+		t.Fatalf("unexpected disconnect signal ok=%t err=%v", ok, errRead)
+	default:
+	}
+	entries := hook.AllEntries()
+	for _, entry := range entries {
+		if strings.Contains(entry.Message, "reason=response_failed") {
+			return
+		}
+	}
+	t.Fatal("expected response.failed lifecycle log entry")
+}
+
+func TestCodexResponsesWebsocketPreservesIncomplete(t *testing.T) {
+	for _, buffering := range []bool{false, true} {
+		t.Run(fmt.Sprintf("buffering=%t", buffering), func(t *testing.T) {
+			reasons := []string{"max_output_tokens", "content_filter", "interrupted"}
+			var connections atomic.Int32
+			var upgrader websocket.Upgrader
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				connections.Add(1)
+				for i, reason := range reasons {
+					if _, _, errRead := conn.ReadMessage(); errRead != nil {
+						return
+					}
+					payload := fmt.Sprintf(`{"type":"response.incomplete","response":{"id":"resp-%d","status":"incomplete","incomplete_details":{"reason":"%s"},"output":[],"usage":{"input_tokens":10,"output_tokens":0,"total_tokens":10}}}`, i, reason)
+					if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(payload)); errWrite != nil {
+						t.Error(errWrite)
+						return
+					}
+				}
+				_, _, _ = conn.ReadMessage()
+			}))
+			defer server.Close()
+			exec := NewCodexAutoExecutor(codexBufferingConfig(buffering))
+			auth := codexTestAuth(server.URL)
+			auth.ID = t.Name()
+			auth.Attributes["websockets"] = "true"
+			req, opts := codexWebsocketRequest()
+			opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: t.Name()}
+			defer exec.CloseExecutionSession(t.Name())
+			ctx := cliproxyexecutor.WithDownstreamWebsocket(t.Context())
+
+			// Each terminal frame must release the turn so the next request can use the same socket.
+			for i, reason := range reasons {
+				result, err := exec.ExecuteStream(ctx, auth, req, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				chunk := <-result.Chunks
+				if chunk.Err != nil || chunk.ResultErr != nil || !chunk.Incomplete {
+					t.Fatalf("%s: expected an incomplete frame, got %+v", reason, chunk)
+				}
+				event := ojson.ParseBytes(chunk.Payload)
+				if event.Get("type").String() != "response.incomplete" || event.Get("response.id").String() != fmt.Sprintf("resp-%d", i) ||
+					event.Get("response.incomplete_details.reason").String() != reason || event.Get("response.usage.total_tokens").Int() != 10 {
+					t.Fatalf("%s: unexpected terminal frame %s", reason, chunk.Payload)
+				}
+				if extra, ok := <-result.Chunks; ok {
+					t.Fatalf("unexpected chunk after %s: %+v", reason, extra)
+				}
+			}
+			if got := connections.Load(); got != 1 {
+				t.Fatalf("upstream connections = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamRecreatesConnectionWhenAuthChanges(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var connectionCount atomic.Int32
+	authHeaders := make(chan string, 2)
+	payloads := make(chan []byte, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connectionIndex := connectionCount.Add(1)
+		conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			t.Errorf("upgrade websocket: %v", errUpgrade)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		authHeaders <- r.Header.Get("Authorization")
+
+		for {
+			_, payload, errRead := conn.ReadMessage()
+			if errRead != nil {
+				return
+			}
+			payloads <- bytes.Clone(payload)
+			completed := []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp-%d","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`, connectionIndex))
+			if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
+				t.Errorf("write completed websocket message: %v", errWrite)
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-auth-switch"
+	defer exec.CloseExecutionSession(sessionID)
+	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+	authA := &cliproxyauth.Auth{ID: "auth-a", Attributes: map[string]string{"api_key": "token-a", "base_url": server.URL}}
+	authB := &cliproxyauth.Auth{ID: "auth-b", Attributes: map[string]string{"api_key": "token-b", "base_url": server.URL}}
+
+	firstPayload := []byte(`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":"first"}]}`)
+	firstResult, errFirst := exec.ExecuteStream(ctx, authA, cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: firstPayload}, opts)
+	if errFirst != nil {
+		t.Fatalf("first ExecuteStream() error = %v", errFirst)
+	}
+	for chunk := range firstResult.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("first stream error = %v", chunk.Err)
+		}
+	}
+
+	incrementalPayload := []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","role":"user","content":"second"}]}`)
+	if result, errSwitch := exec.ExecuteStream(ctx, authB, cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: incrementalPayload}, opts); errSwitch == nil {
+		if result != nil {
+			for range result.Chunks {
+			}
+		}
+		t.Fatal("auth switch with previous_response_id must require transcript replay")
+	} else {
+		if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(errSwitch) {
+			t.Fatalf("auth switch error = %v, want replay-required marker", errSwitch)
+		}
+	}
+
+	replayPayload := []byte(`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":"first"},{"type":"message","role":"assistant","content":"done"},{"type":"message","role":"user","content":"second"}]}`)
+	replayResult, errReplay := exec.ExecuteStream(ctx, authB, cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: replayPayload}, opts)
+	if errReplay != nil {
+		t.Fatalf("replay ExecuteStream() error = %v", errReplay)
+	}
+	for chunk := range replayResult.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("replay stream error = %v", chunk.Err)
+		}
+	}
+
+	if got := connectionCount.Load(); got != 2 {
+		t.Fatalf("upstream connection count = %d, want 2", got)
+	}
+	for i, want := range []string{"Bearer token-a", "Bearer token-b"} {
+		select {
+		case got := <-authHeaders:
+			if got != want {
+				t.Fatalf("connection %d Authorization = %q, want %q", i+1, got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for connection %d headers", i+1)
+		}
+	}
+	for i := range 2 {
+		select {
+		case payload := <-payloads:
+			if i == 1 && ojson.GetBytes(payload, "previous_response_id").Exists() {
+				t.Fatalf("replay payload retained previous_response_id: %s", payload)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for upstream payload %d", i+1)
+		}
+	}
+	select {
+	case payload := <-payloads:
+		t.Fatalf("stale incremental payload reached upstream: %s", payload)
+	default:
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation = %d, want 1", got)
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamSurfacesResponseFailedForNonWebsocket(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	done := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+			t.Errorf("read upstream websocket message: %v", errRead)
+			return
+		}
+		failedPayload := []byte(`{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"type":"invalid_request_error","message":"bad request"}}}`)
+		if errWrite := conn.WriteMessage(websocket.TextMessage, failedPayload); errWrite != nil {
+			t.Errorf("write response.failed websocket message: %v", errWrite)
+			return
+		}
+		<-done
+	}))
+	defer server.Close()
+	defer close(done)
+
 	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
 	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
 	req := cliproxyexecutor.Request{
@@ -1052,32 +1672,270 @@ func TestCodexWebsocketsExecuteStreamMapsMessageTooBigClose(t *testing.T) {
 	select {
 	case chunk, ok := <-result.Chunks:
 		if !ok {
-			t.Fatal("stream closed before error chunk")
+			t.Fatal("stream closed before response.failed error")
 		}
 		if chunk.Err == nil {
-			t.Fatal("error chunk Err = nil, want message-too-big error")
+			t.Fatalf("response.failed chunk Err = nil, payload=%q", chunk.Payload)
 		}
-		statusErr, ok := chunk.Err.(interface{ StatusCode() int })
-		if !ok {
-			t.Fatalf("error type %T does not expose StatusCode", chunk.Err)
-		}
-		if got := statusErr.StatusCode(); got != http.StatusRequestEntityTooLarge {
-			t.Fatalf("status = %d, want %d", got, http.StatusRequestEntityTooLarge)
-		}
-		if got := ojson.Get(chunk.Err.Error(), "error.code").String(); got != "message_too_big" {
-			t.Fatalf("error code = %q, want message_too_big; err=%v", got, chunk.Err)
-		}
-		requestErr, ok := chunk.Err.(interface{ IsRequestScoped() bool })
-		if !ok || !requestErr.IsRequestScoped() {
-			t.Fatalf("message-too-big error should be request scoped, got %T", chunk.Err)
+		if got := statusCodeFromTestError(t, chunk.Err); got != http.StatusBadRequest {
+			t.Fatalf("status = %d, want %d; err=%v", got, http.StatusBadRequest, chunk.Err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for error stream chunk")
+		t.Fatal("timed out waiting for response.failed error")
+	}
+}
+
+func TestCodexWebsocketsExecutePreviousResponseNotFoundDropsQuietly(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/responses" {
+			t.Fatalf("request path = %s, want /responses", r.URL.Path)
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Fatalf("upgrade websocket: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+			t.Fatalf("read upstream websocket message: %v", errRead)
+		}
+		errPayload := []byte(`{"type":"error","error":{"code":"previous_response_not_found","message":"previous response with id 'resp-1' not found"}}`)
+		if errWrite := conn.WriteMessage(websocket.TextMessage, errPayload); errWrite != nil {
+			t.Fatalf("write websocket error: %v", errWrite)
+		}
+		if _, _, errRead := conn.ReadMessage(); errRead == nil {
+			t.Error("expected client to close upstream websocket")
+		}
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-previous-response-missing"
+	defer exec.CloseExecutionSession(sessionID)
+	disconnectCh := exec.UpstreamDisconnectChan(sessionID)
+	if disconnectCh == nil {
+		t.Fatal("expected disconnect channel")
+	}
+
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-1"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	if _, err := exec.Execute(context.Background(), auth, req, opts); err == nil || !strings.Contains(err.Error(), "previous_response_not_found") {
+		t.Fatalf("Execute() error = %v, want previous_response_not_found", err)
+	} else if statusErr, ok := err.(interface{ StatusCode() int }); !ok || statusErr.StatusCode() != http.StatusBadRequest {
+		t.Fatalf("Execute() error = %v, want status %d", err, http.StatusBadRequest)
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation = %d, want 1", got)
+	}
+	select {
+	case errRead, ok := <-disconnectCh:
+		t.Fatalf("unexpected disconnect signal ok=%t err=%v", ok, errRead)
+	default:
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamRecoverableUpstreamErrorDropsQuietly(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/responses" {
+			t.Fatalf("request path = %s, want /responses", r.URL.Path)
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Fatalf("upgrade websocket: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+			t.Fatalf("read upstream websocket message: %v", errRead)
+		}
+		errPayload := []byte(`{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"rate limited"}}`)
+		if errWrite := conn.WriteMessage(websocket.TextMessage, errPayload); errWrite != nil {
+			t.Fatalf("write websocket error: %v", errWrite)
+		}
+		if _, _, errRead := conn.ReadMessage(); errRead == nil {
+			t.Error("expected client to close upstream websocket")
+		}
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-recoverable-upstream-error"
+	defer exec.CloseExecutionSession(sessionID)
+	disconnectCh := exec.UpstreamDisconnectChan(sessionID)
+	if disconnectCh == nil {
+		t.Fatal("expected disconnect channel")
+	}
+
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","input":[{"type":"message","id":"msg-1"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	result, err := exec.ExecuteStream(context.Background(), auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+	if result == nil || result.Chunks == nil {
+		t.Fatal("expected stream result")
+	}
+
+	var chunk cliproxyexecutor.StreamChunk
+	select {
+	case chunk = <-result.Chunks:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream error chunk")
+	}
+	if chunk.Err == nil {
+		t.Fatalf("stream chunk error = nil, want 429")
+	}
+	status, ok := chunk.Err.(interface{ StatusCode() int })
+	if !ok || status.StatusCode() != http.StatusTooManyRequests {
+		t.Fatalf("stream chunk error = %T %v, want 429 status", chunk.Err, chunk.Err)
+	}
+	select {
+	case _, streamOpen := <-result.Chunks:
+		if streamOpen {
+			t.Fatal("stream returned another chunk after terminal error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream cleanup")
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation = %d, want 1", got)
+	}
+	select {
+	case errRead, ok := <-disconnectCh:
+		t.Fatalf("unexpected disconnect signal ok=%t err=%v", ok, errRead)
+	default:
 	}
 }
 
 func TestCodexWebsocketsUpstreamDisconnectChanSignalsOnInvalidate(t *testing.T) {
+	exec := NewCodexWebsocketsExecutor(nil)
+	defer exec.CloseExecutionSession(t.Name())
+	sess := exec.getOrCreateSession(t.Name())
+	disconnects := exec.UpstreamDisconnectChan(t.Name())
+	signal := func(cause error) {
+		t.Helper()
+		conn, _ := newTestWebsocketPair(t)
+		sess.conn = conn
+		sess.connCloser = newWebsocketConnectionCloser(conn)
+		sess.dropUpstreamConn(exec.Identifier(), conn, "test_invalidate", cause, wsDropNotifyDownstream)
+	}
+	check := func(want error, generation uint64) {
+		t.Helper()
+		select {
+		case got := <-disconnects:
+			var event interface{ UpstreamDisconnectGeneration() uint64 }
+			if !errors.Is(got, want) || !errors.As(got, &event) || event.UpstreamDisconnectGeneration() != generation {
+				t.Fatalf("disconnect = %+v, want %v at generation %d", got, want, generation)
+			}
+		default:
+			t.Fatalf("missing disconnect at generation %d", generation)
+		}
+	}
+	first := errors.New("upstream gone")
+	signal(first)
+	check(first, 1)
+	second := errors.New("upstream gone again")
+	signal(second)
+	check(second, 2)
+	signal(errors.New("superseded disconnect"))
+	latest := errors.New("latest disconnect")
+	signal(latest)
+	check(latest, 4)
+}
+
+func TestCodexAutoExecutorDropsUpstreamForCompactReplay(t *testing.T) {
+	exec := NewCodexAutoExecutor(&config.Config{})
+	defer exec.CloseExecutionSession(t.Name())
+	server, closed := newWebsocketTargetServer(t)
+	defer server.Close()
+	sess := exec.wsExec.getOrCreateSession(t.Name())
+	auth := &cliproxyauth.Auth{ID: "auth-1"}
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	ensureWebsocketTargetConn(t, codexEnsureUpstreamConnAdapter(exec.wsExec), auth, sess, auth.ID, wsURL)
+	disconnects := exec.UpstreamDisconnectChan(t.Name())
+	exec.DropUpstreamSession(t.Name(), "compact_replay")
+
+	if current, _ := existingWebsocketSessionConn(sess, auth.ID, wsURL, ""); current != nil {
+		t.Fatal("compact replay retained a reusable connection")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("compact replay kept the old upstream socket open")
+	}
+	select {
+	case err := <-disconnects:
+		t.Fatalf("compact replay disconnected the client: %v", err)
+	default:
+	}
+	if got := exec.UpstreamGeneration(t.Name()); got != 1 {
+		t.Fatalf("generation after compact replay = %d, want 1", got)
+	}
+}
+
+func TestWebsocketSessionCloseEndsActiveAndLateReads(t *testing.T) {
+	conn, _ := newTestWebsocketPair(t)
+	sess := &codexWebsocketSession{conn: conn, connCloser: newWebsocketConnectionCloser(conn)}
+	active := sess.activate(conn)
+	sess.close("codex", "test_close")
+	if sess.conn != nil || sess.connCloser != nil {
+		t.Fatal("session retained a closed connection")
+	}
+	late := sess.activate(conn)
+	if sess.hasActiveReader(conn) {
+		t.Fatal("closed session accepted a reader")
+	}
+	for _, ch := range []chan codexWebsocketRead{active, late} {
+		_, err := sess.readPayload(t.Context(), conn, ch)
+		if err == nil || !strings.Contains(err.Error(), "execution session closed") {
+			t.Fatalf("read error = %v, want execution session closed", err)
+		}
+	}
+}
+
+func TestCloseExecutionSessionOverridesDroppedUpstreamReset(t *testing.T) {
+	exec := NewCodexWebsocketsExecutor(nil)
+	sess := exec.getOrCreateSession(t.Name())
+	conn, peer := newTestWebsocketPair(t)
+	sess.conn = conn
+	sess.connCloser = newWebsocketConnectionCloser(conn)
+	sess.configureConn(conn)
+	readCh := sess.activateCodex(conn)
+	_ = peer.Close()
+	exec.readUpstreamLoop(sess, conn)
+	exec.CloseExecutionSession(t.Name())
+
+	_, err := exec.readTurnPayload(t.Context(), sess, conn, readCh, true, &helps.CodexInstructionTurn{})
+	if err == nil || err != sess.sessionError() {
+		t.Fatalf("read after session close = %v, want the session close error", err)
+	}
+}
+
+func TestCodexWebsocketsExecuteSendErrorWithPreviousResponseIDRequiresReplay(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	accepted := make(chan struct{}, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1085,58 +1943,795 @@ func TestCodexWebsocketsUpstreamDisconnectChanSignalsOnInvalidate(t *testing.T) 
 			return
 		}
 		defer func() { _ = conn.Close() }()
-		for {
-			if _, _, errRead := conn.ReadMessage(); errRead != nil {
+		accepted <- struct{}{}
+		msgType, _, errRead := conn.ReadMessage()
+		if errRead != nil {
+			return
+		}
+		if msgType != websocket.TextMessage {
+			t.Errorf("message type = %d, want text", msgType)
+			return
+		}
+		completed := []byte(`{"type":"response.completed","response":{"id":"resp-retry","output":[]}}`)
+		if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
+			t.Errorf("write completed websocket message: %v", errWrite)
+		}
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	staleConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial stale websocket: %v", err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stale websocket accept")
+	}
+	if errClose := staleConn.Close(); errClose != nil {
+		t.Fatalf("close stale websocket: %v", errClose)
+	}
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-execute-send-replay-required"
+	defer exec.CloseExecutionSession(sessionID)
+	sess := exec.getOrCreateSession(sessionID)
+	sess.connMu.Lock()
+	sess.conn = staleConn
+	sess.connCloser = newWebsocketConnectionCloser(staleConn)
+	sess.authID = "auth-1"
+	sess.wsURL = wsURL + "/responses"
+	sess.connMu.Unlock()
+
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	_, err = exec.Execute(context.Background(), auth, req, opts)
+	if err == nil {
+		t.Fatalf("Execute() error = nil, want replay-required error")
+	}
+	if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(err) {
+		t.Fatalf("Execute() error = %v, want replay-required marker", err)
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation after send error = %d, want 1", got)
+	}
+	select {
+	case <-accepted:
+		t.Fatalf("unexpected retry dial with stale previous_response_id")
+	default:
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamSendErrorWithPreviousResponseIDRequiresReplay(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	accepted := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		accepted <- struct{}{}
+		msgType, _, errRead := conn.ReadMessage()
+		if errRead != nil {
+			return
+		}
+		if msgType != websocket.TextMessage {
+			t.Errorf("message type = %d, want text", msgType)
+			return
+		}
+		completed := []byte(`{"type":"response.completed","response":{"id":"resp-retry","output":[]}}`)
+		if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
+			t.Errorf("write completed websocket message: %v", errWrite)
+		}
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	staleConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial stale websocket: %v", err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stale websocket accept")
+	}
+	if errClose := staleConn.Close(); errClose != nil {
+		t.Fatalf("close stale websocket: %v", errClose)
+	}
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-send-replay-required"
+	defer exec.CloseExecutionSession(sessionID)
+	sess := exec.getOrCreateSession(sessionID)
+	sess.connMu.Lock()
+	sess.conn = staleConn
+	sess.connCloser = newWebsocketConnectionCloser(staleConn)
+	sess.authID = "auth-1"
+	sess.wsURL = wsURL + "/responses"
+	sess.connMu.Unlock()
+
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	_, err = exec.ExecuteStream(context.Background(), auth, req, opts)
+	if err == nil {
+		t.Fatalf("ExecuteStream() error = nil, want replay-required error")
+	}
+	if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(err) {
+		t.Fatalf("ExecuteStream() error = %v, want replay-required marker", err)
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation after send error = %d, want 1", got)
+	}
+	select {
+	case <-accepted:
+		t.Fatalf("unexpected retry dial with stale previous_response_id")
+	default:
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamCarriesRecreatedHandshakeHeadersIntoReplay(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	accepted := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := make(http.Header)
+		headers.Set("X-Codex-Turn-State", "state-recreated")
+		conn, err := upgrader.Upgrade(w, r, headers)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		accepted <- struct{}{}
+		for range 2 {
+			msgType, _, errRead := conn.ReadMessage()
+			if errRead != nil {
+				return
+			}
+			if msgType != websocket.TextMessage {
+				t.Errorf("message type = %d, want text", msgType)
+				return
+			}
+			completed := []byte(`{"type":"response.completed","response":{"id":"resp-replay","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`)
+			if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
+				t.Errorf("write completed websocket message: %v", errWrite)
 				return
 			}
 		}
 	}))
 	defer server.Close()
 
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-recreated-replay-headers"
+	defer exec.CloseExecutionSession(sessionID)
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FromString("openai-response"),
+		ResponseFormat: sdktranslator.FromString("openai-response"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+
+	requestWithPreviousResponse := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"type":"response.create","model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2"}]}`),
+	}
+	_, err := exec.ExecuteStream(ctx, auth, requestWithPreviousResponse, opts)
+	if err == nil {
+		t.Fatal("ExecuteStream() error = nil, want replay-required error")
+	}
+	if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(err) {
+		t.Fatalf("ExecuteStream() error = %v, want replay-required marker", err)
+	}
+
+	replayRequest := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","input":[{"type":"message","id":"msg-1"},{"type":"message","id":"msg-2"}]}`),
+	}
+	result, err := exec.ExecuteStream(ctx, auth, replayRequest, opts)
 	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
+		t.Fatalf("replay ExecuteStream() error = %v", err)
 	}
-	defer func() { _ = conn.Close() }()
-
-	exec := NewCodexWebsocketsExecutor(&config.Config{})
-	exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
-	sessionID := "sess-1"
-	disconnectCh := exec.UpstreamDisconnectChan(sessionID)
-	if disconnectCh == nil {
-		t.Fatal("expected disconnect channel")
+	if got := result.Headers.Get("X-Codex-Turn-State"); got != "state-recreated" {
+		t.Fatalf("recreated handshake turn-state = %q, want state-recreated", got)
 	}
-
-	sess := exec.getOrCreateSession(sessionID)
-	if sess == nil {
-		t.Fatal("expected session")
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("stream chunk error = %v", chunk.Err)
+		}
 	}
-	sess.connMu.Lock()
-	sess.conn = conn
-	sess.authID = "auth-1"
-	sess.wsURL = "ws://example.test/responses"
-	sess.readerConn = conn
-	sess.connMu.Unlock()
-
-	upstreamErr := errors.New("upstream gone")
-	exec.invalidateUpstreamConn(sess, conn, "test_invalidate", upstreamErr)
+	nextRequest := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","input":[{"type":"message","id":"msg-3"}]}`),
+	}
+	nextResult, err := exec.ExecuteStream(ctx, auth, nextRequest, opts)
+	if err != nil {
+		t.Fatalf("next ExecuteStream() error = %v", err)
+	}
+	if got := nextResult.Headers.Get("X-Codex-Turn-State"); got != "" {
+		t.Fatalf("recreated handshake turn-state was replayed twice: %q", got)
+	}
+	for chunk := range nextResult.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("next stream chunk error = %v", chunk.Err)
+		}
+	}
 
 	select {
-	case errRead, ok := <-disconnectCh:
-		if !ok {
-			t.Fatal("expected disconnect channel to deliver error before closing")
+	case <-accepted:
+	default:
+		t.Fatal("upstream websocket was not created")
+	}
+	select {
+	case <-accepted:
+		t.Fatal("transcript replay opened an unnecessary second websocket")
+	default:
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamMissingUpstreamWithPreviousResponseIDRequiresReplay(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	upstreamPayload := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
 		}
-		if errRead == nil || errRead.Error() != upstreamErr.Error() {
-			t.Fatalf("disconnect error = %v, want %v", errRead, upstreamErr)
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		msgType, payload, errRead := conn.ReadMessage()
+		if errRead != nil {
+			return
+		}
+		if msgType != websocket.TextMessage {
+			t.Errorf("message type = %d, want text", msgType)
+			return
+		}
+		upstreamPayload <- bytes.Clone(payload)
+		completed := []byte(`{"type":"response.completed","response":{"id":"resp-new","output":[]}}`)
+		if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
+			t.Errorf("write completed websocket message: %v", errWrite)
+		}
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-missing-upstream-replay-required"
+	defer exec.CloseExecutionSession(sessionID)
+	sess := exec.getOrCreateSession(sessionID)
+	sess.connMu.Lock()
+	sess.upstreamGeneration = 1
+	sess.conn = nil
+	sess.connMu.Unlock()
+
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	_, err := exec.ExecuteStream(cliproxyexecutor.WithDownstreamWebsocket(context.Background()), auth, req, opts)
+	if err == nil {
+		t.Fatalf("ExecuteStream() error = nil, want replay-required error")
+	}
+	if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(err) {
+		t.Fatalf("ExecuteStream() error = %v, want replay-required marker", err)
+	}
+	rules := []config.RequestScopedErrorRule{{
+		Status: http.StatusBadRequest,
+		Match:  []string{"invalid_request_error", "upstream_recreated"},
+		Action: cliproxyauth.RequestScopedActionContinueAndCooldown,
+	}}
+	if action, matched := cliproxyauth.MatchRequestScopedErrorRules(rules, err); matched {
+		t.Fatalf("recreating a socket triggered credential action %q", action)
+	}
+	select {
+	case payload := <-upstreamPayload:
+		t.Fatalf("stale previous_response_id request was sent to fresh upstream: %s", payload)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamReadErrorWithPreviousResponseIDRequiresReplay(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	accepted := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		accepted <- struct{}{}
+		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+			_ = conn.Close()
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-read-replay-required"
+	defer exec.CloseExecutionSession(sessionID)
+
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	result, err := exec.ExecuteStream(context.Background(), auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v, want stream result", err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for websocket accept")
+	}
+
+	select {
+	case chunk, ok := <-result.Chunks:
+		if !ok {
+			t.Fatal("stream closed without replay-required error")
+		}
+		if chunk.Err == nil {
+			t.Fatalf("stream chunk error = nil, want replay-required error")
+		}
+		if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(chunk.Err) {
+			t.Fatalf("stream chunk error = %v, want replay-required marker", chunk.Err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for disconnect signal")
+		t.Fatal("timed out waiting for stream replay-required error")
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation after read error = %d, want 1", got)
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamReadErrorWithoutPreviousResponseIDDoesNotRequireReplay(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	accepted := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		accepted <- struct{}{}
+		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+			_ = conn.Close()
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-read-reset-no-replay"
+	defer exec.CloseExecutionSession(sessionID)
+
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","input":[{"type":"message","id":"msg-1"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	result, err := exec.ExecuteStream(context.Background(), auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v, want stream result", err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for websocket accept")
+	}
+
+	select {
+	case chunk, ok := <-result.Chunks:
+		if !ok {
+			t.Fatal("stream closed without read error")
+		}
+		if chunk.Err == nil {
+			t.Fatalf("stream chunk error = nil, want read error")
+		}
+		if cliproxyexecutor.IsUpstreamWebsocketReplayRequired(chunk.Err) {
+			t.Fatalf("stream chunk error = %v, must not be replay-required marker", chunk.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream read error")
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation after read error = %d, want 1", got)
+	}
+}
+
+func TestCodexWebsocketsExecuteReadErrorWithPreviousResponseIDRequiresReplay(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	accepted := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		accepted <- struct{}{}
+		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+			_ = conn.Close()
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-execute-read-replay-required"
+	defer exec.CloseExecutionSession(sessionID)
+
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := exec.Execute(context.Background(), auth, req, opts)
+		errCh <- err
+	}()
+
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for websocket accept")
+	}
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("Execute() error = nil, want replay-required error")
+		}
+		if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(err) {
+			t.Fatalf("Execute() error = %v, want replay-required marker", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Execute replay-required error")
+	}
+	if got := exec.UpstreamGeneration(sessionID); got != 1 {
+		t.Fatalf("upstream generation after read error = %d, want 1", got)
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamUnexpectedBinaryDoesNotRequireReplay(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	receivedRequest := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+			return
+		}
+		receivedRequest <- struct{}{}
+		if errWrite := conn.WriteMessage(websocket.BinaryMessage, []byte("unexpected")); errWrite != nil {
+			t.Errorf("write binary websocket message: %v", errWrite)
+		}
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-stream-binary-no-replay"
+	defer exec.CloseExecutionSession(sessionID)
+
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	result, err := exec.ExecuteStream(context.Background(), auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v, want stream result", err)
+	}
+	select {
+	case <-receivedRequest:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for websocket request")
+	}
+
+	select {
+	case chunk, ok := <-result.Chunks:
+		if !ok {
+			t.Fatal("stream closed without unexpected binary error")
+		}
+		if chunk.Err == nil || !strings.Contains(chunk.Err.Error(), "unexpected binary message") {
+			t.Fatalf("stream chunk error = %v, want unexpected binary", chunk.Err)
+		}
+		if cliproxyexecutor.IsUpstreamWebsocketReplayRequired(chunk.Err) {
+			t.Fatalf("stream chunk error = %v, must not be replay-required marker", chunk.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for unexpected binary error")
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamSessionCloseWithPreviousResponseIDDoesNotRequireReplay(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	receivedRequest := make(chan struct{}, 1)
+	releaseServer := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade websocket: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+			return
+		}
+		receivedRequest <- struct{}{}
+		<-releaseServer
+	}))
+	defer server.Close()
+	defer close(releaseServer)
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-stream-session-close-no-replay"
+	defer exec.CloseExecutionSession(sessionID)
+
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-2"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	result, err := exec.ExecuteStream(context.Background(), auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v, want stream result", err)
+	}
+	select {
+	case <-receivedRequest:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for websocket request")
+	}
+
+	exec.CloseExecutionSession(sessionID)
+
+	select {
+	case chunk, ok := <-result.Chunks:
+		if !ok {
+			t.Fatal("stream closed without session close error")
+		}
+		if chunk.Err == nil || !strings.Contains(chunk.Err.Error(), "execution session closed") {
+			t.Fatalf("stream chunk error = %v, want execution session closed", chunk.Err)
+		}
+		if cliproxyexecutor.IsUpstreamWebsocketReplayRequired(chunk.Err) {
+			t.Fatalf("stream chunk error = %v, must not be replay-required marker", chunk.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream session close error")
+	}
+}
+
+func TestCodexWebsocketsExecuteStreamHandshakeStatusUnlocksSessionRequest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer server.Close()
+
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	sessionID := "sess-handshake-status-unlock"
+	defer exec.CloseExecutionSession(sessionID)
+	auth := &cliproxyauth.Auth{ID: "auth-1", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5-codex",
+		Payload: []byte(`{"model":"gpt-5-codex","input":[{"type":"message","id":"msg-1"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("codex"),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+		},
+	}
+
+	if _, err := exec.ExecuteStream(context.Background(), auth, req, opts); err == nil {
+		t.Fatalf("first ExecuteStream() error = nil, want handshake status error")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := exec.ExecuteStream(context.Background(), auth, req, opts)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("second ExecuteStream() error = nil, want handshake status error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second ExecuteStream() blocked; session request mutex was not released")
+	}
+}
+
+func TestCodexWebsocketsReadLoopIgnoresStaleConnErrors(t *testing.T) {
+	stale, stalePeer := newTestWebsocketPair(t)
+	current, _ := newTestWebsocketPair(t)
+	sess := &codexWebsocketSession{conn: current}
+	sess.configureConn(current)
+	readCh := sess.activateCodex(current)
+	defer sess.clearActive(current, readCh)
+
+	_ = stalePeer.Close()
+	NewCodexWebsocketsExecutor(nil).readUpstreamLoop(sess, stale)
+
+	if active, _ := sess.activeForConn(current); active != readCh {
+		t.Fatal("stale disconnect displaced the current reader")
+	}
+	select {
+	case event := <-readCh:
+		t.Fatalf("current reader received a stale event: %v", event)
+	default:
+	}
+}
+
+func TestCodexWebsocketReadFailureAfterCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		frame int
+		data  []byte
+	}{
+		{"message too big", websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseMessageTooBig, "too big")},
+		{"unexpected binary", websocket.BinaryMessage, []byte("unexpected")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, peer := newTestWebsocketPair(t)
+			sess := &codexWebsocketSession{conn: conn, connCloser: newWebsocketConnectionCloser(conn)}
+			sess.configureConn(conn)
+			lifecycle := &trackedWebsocketLifecycle{}
+			if err := sess.bindExecutionLifecycle(lifecycle, conn, sess.connCloser); err != nil {
+				t.Fatal(err)
+			}
+			defer lifecycle.End("test_complete")
+			readCh := sess.activateCodex(conn)
+
+			// Queue both frames before the caller consumes its terminal event.
+			const completed = `{"type":"response.completed","response":{"id":"resp-1","output":[]}}`
+			if err := peer.WriteMessage(websocket.TextMessage, []byte(completed)); err != nil {
+				t.Fatal(err)
+			}
+			if err := peer.WriteMessage(tc.frame, tc.data); err != nil {
+				t.Fatal(err)
+			}
+			NewCodexWebsocketsExecutor(nil).readUpstreamLoop(sess, conn)
+			if lifecycle.ends.Load() != 0 {
+				t.Fatal("upstream disconnect ended the turn before completion delivery")
+			}
+			payload, err := sess.readPayload(t.Context(), conn, readCh)
+			if err != nil || string(payload) != completed {
+				t.Fatalf("terminal read = %s, %v", payload, err)
+			}
+			sess.clearActive(conn, readCh)
+			if sess.conn != nil || sess.upstreamGeneration != 1 {
+				t.Fatalf("next turn sees conn=%p generation=%d, want nil and 1", sess.conn, sess.upstreamGeneration)
+			}
+		})
+	}
+}
+
+func TestCodexWebsocketsReadLoopKeepsCurrentConnWithoutActiveReader(t *testing.T) {
+	conn, peer := newTestWebsocketPair(t)
+	sess := &codexWebsocketSession{conn: conn, connCloser: newWebsocketConnectionCloser(conn)}
+	sess.configureConn(conn)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		NewCodexWebsocketsExecutor(nil).readUpstreamLoop(sess, conn)
+	}()
+
+	pongs := make(chan string, 1)
+	peer.SetPongHandler(func(data string) error {
+		pongs <- data
+		return nil
+	})
+	const completed = `{"type":"response.completed","response":{"id":"current","output":[]}}`
+	go func() {
+		if _, _, errRead := peer.ReadMessage(); errRead == nil {
+			_ = peer.WriteMessage(websocket.TextMessage, []byte(completed))
+		}
+	}()
+	if errWrite := peer.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"idle"}}`)); errWrite != nil {
+		t.Fatalf("write unsolicited frame: %v", errWrite)
+	}
+	// The pong confirms the read loop has consumed the unsolicited frame.
+	waitForPingPong(t, peer, pongs, "after-idle-frame")
+
+	readCh := sess.activateCodex(conn)
+	if errWrite := writeCodexWebsocketMessage(sess, conn, []byte(`{"type":"response.create","input":[]}`)); errWrite != nil {
+		t.Fatalf("write next turn: %v", errWrite)
+	}
+	select {
+	case event := <-readCh:
+		if event.err != nil || string(event.payload) != completed {
+			t.Fatalf("next turn received %s, %v", event.payload, event.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("next turn timed out")
+	}
+	sess.close("codex", "test_complete")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream reader remained active after session close")
 	}
 }
 
 func TestApplyCodexWebsocketHeadersDefaultsToCurrentResponsesBeta(t *testing.T) {
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, nil, "", nil, false)
+	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, nil, "", nil, false, nil)
 
 	if got := headers.Get("OpenAI-Beta"); got != codexResponsesWebsocketBetaHeaderValue {
 		t.Fatalf("OpenAI-Beta = %s, want %s", got, codexResponsesWebsocketBetaHeaderValue)
@@ -1213,7 +2808,7 @@ func TestApplyCodexWebsocketHeadersDefaultsToCodexCloaking(t *testing.T) {
 			headers.Set("User-Agent", "existing-ua")
 			headers.Set("Originator", "existing-origin")
 
-			headers = applyCodexWebsocketHeaders(ctx, headers, tt.auth, tt.token, cfg, false)
+			headers = applyCodexWebsocketHeaders(ctx, headers, tt.auth, tt.token, cfg, false, nil)
 
 			if got := headers.Get("User-Agent"); got != codexUserAgent {
 				t.Fatalf("User-Agent = %q, want %q", got, codexUserAgent)
@@ -1243,7 +2838,7 @@ func TestApplyCodexWebsocketHeadersPassesThroughClientIdentityHeadersWhenCloakin
 		"X-Codex-Window-Id":     "window-1",
 	})
 
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{"session_id": {"cache-key"}, "Conversation_id": {"cache-key"}}, auth, "", cfg, true)
+	headers := applyCodexWebsocketHeaders(ctx, nil, auth, "", cfg, true, nil)
 
 	if got := headers.Get("Originator"); got != "Codex Desktop" {
 		t.Fatalf("Originator = %s, want %s", got, "Codex Desktop")
@@ -1322,39 +2917,16 @@ func TestApplyCodexWebsocketHeadersNativeSessionCombinations(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		for _, withCacheAliases := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/cache_aliases=%t", tt.name, withCacheAliases), func(t *testing.T) {
-				ctx := contextWithGinHeaders(tt.clientHeaders)
-				initialHeaders := http.Header{}
-				if withCacheAliases {
-					initialHeaders = http.Header{"session_id": {"cache-alias"}, "Conversation_id": {"cache-alias"}}
-				}
-				got := applyCodexWebsocketHeaders(ctx, initialHeaders, auth, "", cfg, true)
-
-				if tt.wantSessionID != "" {
-					if val := got.Get("Session-Id"); val != tt.wantSessionID {
-						t.Errorf("Session-Id = %q, want %q", val, tt.wantSessionID)
-					}
-				} else if val := got.Get("Session-Id"); val != "" {
-					t.Errorf("unexpected Session-Id = %q", val)
-				}
-
-				if tt.wantThreadID != "" {
-					if val := got.Get("Thread-Id"); val != tt.wantThreadID {
-						t.Errorf("Thread-Id = %q, want %q", val, tt.wantThreadID)
-					}
-				} else if val := got.Get("Thread-Id"); val != "" {
-					t.Errorf("unexpected Thread-Id = %q", val)
-				}
-
-				if hasSessionAlias := headerValueCaseInsensitive(got, "session_id"); hasSessionAlias != "" {
-					t.Errorf("unexpected synthesized session_id alias = %q", hasSessionAlias)
-				}
-				if hasConversationAlias := headerValueCaseInsensitive(got, "conversation_id"); hasConversationAlias != "" {
-					t.Errorf("unexpected synthesized conversation_id alias = %q", hasConversationAlias)
-				}
-			})
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := contextWithGinHeaders(tt.clientHeaders)
+			got := applyCodexWebsocketHeaders(ctx, nil, auth, "", cfg, true, nil)
+			if val := got.Get("Session-Id"); val != tt.wantSessionID {
+				t.Errorf("Session-Id = %q, want %q", val, tt.wantSessionID)
+			}
+			if val := got.Get("Thread-Id"); val != tt.wantThreadID {
+				t.Errorf("Thread-Id = %q, want %q", val, tt.wantThreadID)
+			}
+		})
 	}
 }
 
@@ -1369,13 +2941,13 @@ func TestApplyCodexWebsocketHeadersCanonicalizesLegacyUnderscoreSessionHeader(t 
 		"Session_id": "legacy-underscore-session",
 	})
 
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, auth, "", nil, false)
+	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, auth, "", nil, false, nil)
 
-	if got := headers["session_id"]; len(got) != 1 || got[0] != "legacy-underscore-session" {
-		t.Fatalf("session_id = %#v, want [legacy-underscore-session]", got)
+	if got := headers["Session-Id"]; len(got) != 1 || got[0] != "legacy-underscore-session" {
+		t.Fatalf("Session-Id = %#v, want [legacy-underscore-session]", got)
 	}
-	if got := headers.Get("Session-Id"); got != "" {
-		t.Fatalf("Session-Id = %s, want empty", got)
+	if _, ok := headers["session_id"]; ok {
+		t.Fatalf("legacy session_id header reached upstream: %#v", headers)
 	}
 }
 
@@ -1392,7 +2964,7 @@ func TestApplyCodexWebsocketHeadersUsesConfigDefaultsForOAuth(t *testing.T) {
 		Metadata: map[string]any{"email": "user@example.com"},
 	}
 
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "", cfg, false)
+	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "", cfg, false, nil)
 
 	if got := headers.Get("User-Agent"); got != "my-codex-client/1.0" {
 		t.Fatalf("User-Agent = %s, want %s", got, "my-codex-client/1.0")
@@ -1425,7 +2997,7 @@ func TestApplyCodexWebsocketHeadersPrefersExistingHeadersOverClientAndConfig(t *
 	headers.Set("User-Agent", "existing-ua")
 	headers.Set("X-Codex-Beta-Features", "existing-beta")
 
-	got := applyCodexWebsocketHeaders(ctx, headers, auth, "", cfg, false)
+	got := applyCodexWebsocketHeaders(ctx, headers, auth, "", cfg, false, nil)
 
 	if gotVal := got.Get("User-Agent"); gotVal != "existing-ua" {
 		t.Fatalf("User-Agent = %s, want %s", gotVal, "existing-ua")
@@ -1452,7 +3024,7 @@ func TestApplyCodexWebsocketHeadersConfigUserAgentOverridesClientHeader(t *testi
 		"X-Codex-Beta-Features": "client-beta",
 	})
 
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, auth, "", cfg, false)
+	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, auth, "", cfg, false, nil)
 
 	if got := headers.Get("User-Agent"); got != "config-ua" {
 		t.Fatalf("User-Agent = %s, want %s", got, "config-ua")
@@ -1475,7 +3047,7 @@ func TestApplyCodexWebsocketHeadersIgnoresConfigForAPIKeyAuth(t *testing.T) {
 		Attributes: map[string]string{"api_key": "sk-test"},
 	}
 
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "sk-test", cfg, false)
+	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "sk-test", cfg, false, nil)
 
 	if got := headers.Get("User-Agent"); got != "" {
 		t.Fatalf("User-Agent = %s, want empty", got)
@@ -1492,7 +3064,7 @@ func TestApplyCodexWebsocketHeadersPreservesExplicitAPIKeyUserAgent(t *testing.T
 	auth := &cliproxyauth.Auth{Provider: "codex", Attributes: map[string]string{"api_key": "sk-test"}}
 	ctx := contextWithGinHeaders(map[string]string{"User-Agent": "api-key-client/1.0", "Originator": "explicit-origin"})
 
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, auth, "sk-test", nil, false)
+	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, auth, "sk-test", nil, false, nil)
 
 	if got := headers.Get("User-Agent"); got != "api-key-client/1.0" {
 		t.Fatalf("User-Agent = %s, want api-key-client/1.0", got)
@@ -1505,7 +3077,7 @@ func TestApplyCodexWebsocketHeadersPreservesExplicitAPIKeyUserAgent(t *testing.T
 func TestApplyCodexWebsocketHeadersUsesCanonicalAccountHeader(t *testing.T) {
 	auth := &cliproxyauth.Auth{Provider: "codex", Metadata: map[string]any{"account_id": "acct-1"}}
 
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "", nil, false)
+	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "", nil, false, nil)
 
 	if got := headerValueCaseInsensitive(headers, "ChatGPT-Account-ID"); got != "acct-1" {
 		t.Fatalf("ChatGPT-Account-ID = %s, want acct-1", got)
@@ -1519,19 +3091,20 @@ func TestApplyCodexWebsocketHeadersUsesCanonicalAccountHeader(t *testing.T) {
 	}
 }
 
-func TestApplyCodexPromptCacheHeadersSetsSessionIDAndLegacyConversation(t *testing.T) {
+func TestApplyCodexPromptCacheHeadersSetsCanonicalSessionID(t *testing.T) {
 	req := cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"prompt_cache_key":"cache-1"}`)}
 
-	_, headers := applyCodexPromptCacheHeaders("openai-response", req, []byte(`{"model":"gpt-5-codex"}`))
+	doc := ojson.NewDocString(`{"model":"gpt-5-codex"}`)
+	headers, err := applyCodexPromptCacheHeadersWithContextDoc(context.Background(), "openai-response", req, doc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	if got := headers["session_id"]; len(got) != 1 || got[0] != "cache-1" {
-		t.Fatalf("session_id = %#v, want [cache-1]", got)
+	if got := headers["Session-Id"]; len(got) != 1 || got[0] != "cache-1" {
+		t.Fatalf("Session-Id = %#v, want [cache-1]", got)
 	}
-	if got := headers.Get("Session-Id"); got != "" {
-		t.Fatalf("Session-Id = %s, want empty", got)
-	}
-	if got := headers.Get("Conversation_id"); got != "cache-1" {
-		t.Fatalf("Conversation_id = %s, want cache-1", got)
+	if got := headers.Get("Conversation_id"); got != "" {
+		t.Fatalf("legacy Conversation_id header = %q, want empty", got)
 	}
 }
 
@@ -1543,16 +3116,18 @@ func TestApplyCodexPromptCacheHeadersUsesDerivedSessionUUID(t *testing.T) {
 		Payload:  []byte(`{"input":"hello"}`),
 		Metadata: map[string]any{cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:derived-root"},
 	}
-	body, headers := applyCodexPromptCacheHeaders(sdktranslator.FormatInteractions, req, []byte(`{"model":"gpt-5-codex"}`))
+	doc := ojson.NewDocString(`{"model":"gpt-5-codex"}`)
+	headers, err := applyCodexPromptCacheHeadersWithContextDoc(context.Background(), sdktranslator.FormatInteractions, req, doc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := doc.Bytes()
 	cacheKey := ojson.GetBytes(body, "prompt_cache_key").String()
 	if _, errParse := uuid.Parse(cacheKey); errParse != nil {
 		t.Fatalf("prompt_cache_key %q is not a UUID: %v", cacheKey, errParse)
 	}
-	if got := headers["session_id"]; len(got) != 1 || got[0] != cacheKey {
-		t.Fatalf("session_id = %#v, want [%q]", got, cacheKey)
-	}
-	if got := headers.Get("Conversation_id"); got != cacheKey {
-		t.Fatalf("Conversation_id = %q, want %q", got, cacheKey)
+	if got := headers["Session-Id"]; len(got) != 1 || got[0] != cacheKey {
+		t.Fatalf("Session-Id = %#v, want [%q]", got, cacheKey)
 	}
 }
 
@@ -1575,8 +3150,18 @@ func TestApplyCodexPromptCacheHeadersKeepsExecutionSessionAcrossIncrementalRoots
 			cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:second-root",
 		},
 	}
-	firstBody, _ := applyCodexPromptCacheHeaders(sdktranslator.FormatOpenAIResponse, firstReq, []byte(`{"model":"gpt-5-codex"}`))
-	secondBody, _ := applyCodexPromptCacheHeaders(sdktranslator.FormatOpenAIResponse, secondReq, []byte(`{"model":"gpt-5-codex"}`))
+	firstDoc := ojson.NewDocString(`{"model":"gpt-5-codex"}`)
+	_, errFirst := applyCodexPromptCacheHeadersWithContextDoc(context.Background(), sdktranslator.FormatOpenAIResponse, firstReq, firstDoc, nil)
+	if errFirst != nil {
+		t.Fatal(errFirst)
+	}
+	firstBody := firstDoc.Bytes()
+	secondDoc := ojson.NewDocString(`{"model":"gpt-5-codex"}`)
+	_, errSecond := applyCodexPromptCacheHeadersWithContextDoc(context.Background(), sdktranslator.FormatOpenAIResponse, secondReq, secondDoc, nil)
+	if errSecond != nil {
+		t.Fatal(errSecond)
+	}
+	secondBody := secondDoc.Bytes()
 	firstKey := ojson.GetBytes(firstBody, "prompt_cache_key").String()
 	secondKey := ojson.GetBytes(secondBody, "prompt_cache_key").String()
 	if firstKey == "" || firstKey != secondKey {
@@ -1600,8 +3185,18 @@ func TestApplyCodexPromptCacheHeadersClaudeUsesClaudeCodeSessionID(t *testing.T)
 		}`),
 	}
 
-	firstBody, firstHeaders := applyCodexPromptCacheHeaders("claude", firstReq, []byte(`{"model":"gpt-5-codex"}`))
-	secondBody, secondHeaders := applyCodexPromptCacheHeaders("claude", secondReq, []byte(`{"model":"gpt-5-codex"}`))
+	firstDoc := ojson.NewDocString(`{"model":"gpt-5-codex"}`)
+	firstHeaders, errFirst := applyCodexPromptCacheHeadersWithContextDoc(context.Background(), "claude", firstReq, firstDoc, nil)
+	if errFirst != nil {
+		t.Fatal(errFirst)
+	}
+	firstBody := firstDoc.Bytes()
+	secondDoc := ojson.NewDocString(`{"model":"gpt-5-codex"}`)
+	secondHeaders, errSecond := applyCodexPromptCacheHeadersWithContextDoc(context.Background(), "claude", secondReq, secondDoc, nil)
+	if errSecond != nil {
+		t.Fatal(errSecond)
+	}
+	secondBody := secondDoc.Bytes()
 
 	firstKey := ojson.GetBytes(firstBody, "prompt_cache_key").String()
 	secondKey := ojson.GetBytes(secondBody, "prompt_cache_key").String()
@@ -1611,11 +3206,11 @@ func TestApplyCodexPromptCacheHeadersClaudeUsesClaudeCodeSessionID(t *testing.T)
 	if secondKey != firstKey {
 		t.Fatalf("same Claude Code session_id produced different websocket prompt_cache_key: first=%q second=%q", firstKey, secondKey)
 	}
-	if got := firstHeaders["session_id"]; len(got) != 1 || got[0] != firstKey {
-		t.Fatalf("first session_id = %#v, want [%q]", got, firstKey)
+	if got := firstHeaders["Session-Id"]; len(got) != 1 || got[0] != firstKey {
+		t.Fatalf("first Session-Id = %#v, want [%q]", got, firstKey)
 	}
-	if got := secondHeaders["session_id"]; len(got) != 1 || got[0] != firstKey {
-		t.Fatalf("second session_id = %#v, want [%q]", got, firstKey)
+	if got := secondHeaders["Session-Id"]; len(got) != 1 || got[0] != firstKey {
+		t.Fatalf("second Session-Id = %#v, want [%q]", got, firstKey)
 	}
 }
 
@@ -1625,7 +3220,12 @@ func TestApplyCodexPromptCacheHeadersClaudeRejectsBareUserID(t *testing.T) {
 		Payload: []byte(`{"metadata":{"user_id":"same-user-across-chats"},"messages":[{"role":"user","content":[{"type":"text","text":"first"}]}]}`),
 	}
 
-	body, headers := applyCodexPromptCacheHeaders("claude", req, []byte(`{"model":"gpt-5-codex"}`))
+	doc := ojson.NewDocString(`{"model":"gpt-5-codex"}`)
+	headers, err := applyCodexPromptCacheHeadersWithContextDoc(context.Background(), "claude", req, doc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := doc.Bytes()
 
 	if got := ojson.GetBytes(body, "prompt_cache_key").String(); got != "" {
 		t.Fatalf("bare metadata.user_id must not create websocket prompt_cache_key, got %q; body=%s", got, string(body))
@@ -1638,6 +3238,49 @@ func TestApplyCodexPromptCacheHeadersClaudeRejectsBareUserID(t *testing.T) {
 	}
 	if got := headers.Get("Conversation_id"); got != "" {
 		t.Fatalf("bare metadata.user_id must not create websocket Conversation_id, got %q", got)
+	}
+}
+
+func TestApplyCodexWebsocketHeadersPreservesWindowAndThreadHeaders(t *testing.T) {
+	ctx := contextWithGinHeaders(map[string]string{
+		"X-Codex-Window-Id": "cache-ws-1:3",
+		"Thread-Id":         "thread-ws-1",
+	})
+	headers := applyCodexWebsocketHeaders(ctx, nil, &cliproxyauth.Auth{Provider: "codex"}, "oauth-token", nil, false, nil)
+
+	if got := headers.Get("X-Codex-Window-Id"); got != "cache-ws-1:3" {
+		t.Fatalf("X-Codex-Window-Id = %q, want cache-ws-1:3", got)
+	}
+	if got := headers.Get("Thread-Id"); got != "thread-ws-1" {
+		t.Fatalf("Thread-Id = %q, want thread-ws-1", got)
+	}
+}
+
+func TestApplyCodexClientMetadataCompatibilityHeadersOverridesStaleHeaders(t *testing.T) {
+	headers := http.Header{}
+	headers.Set("X-Codex-Turn-Metadata", `{"prompt_cache_key":"cache-old","window_id":"cache-old:0"}`)
+	headers.Set("X-Codex-Window-Id", "cache-old:0")
+	body := []byte(`{"client_metadata":{"x-codex-turn-state":"request-state","ws_request_header_x_openai_internal_codex_responses_lite":"true","x-codex-turn-metadata":"{\"prompt_cache_key\":\"cache-new\",\"window_id\":\"cache-new:2\"}","x-codex-window-id":"cache-new:2","x-codex-parent-thread-id":"parent-1","x-openai-subagent":"compact"}}`)
+
+	applyCodexClientMetadataCompatibilityHeaders(headers, body, nil, nil)
+
+	if got := headers.Get("X-Codex-Turn-Metadata"); !strings.Contains(got, "cache-new:2") || strings.Contains(got, "cache-old") {
+		t.Fatalf("X-Codex-Turn-Metadata was not refreshed from client_metadata: %s", got)
+	}
+	if got := headers.Get("X-Codex-Window-Id"); got != "cache-new:2" {
+		t.Fatalf("X-Codex-Window-Id = %q, want cache-new:2", got)
+	}
+	if got := headers.Get("X-Codex-Parent-Thread-Id"); got != "parent-1" {
+		t.Fatalf("X-Codex-Parent-Thread-Id = %q, want parent-1", got)
+	}
+	if got := headers.Get("X-Openai-Subagent"); got != "compact" {
+		t.Fatalf("X-Openai-Subagent = %q, want compact", got)
+	}
+	if got := headers.Get(codexTurnStateHeader); got != "" {
+		t.Fatalf("%s = %q, want empty on websocket handshake", codexTurnStateHeader, got)
+	}
+	if got := headers.Get(codexResponsesLiteHeader); got != "" {
+		t.Fatalf("%s = %q, want empty on websocket handshake", codexResponsesLiteHeader, got)
 	}
 }
 
@@ -1716,6 +3359,49 @@ func TestParseCodexWebsocketErrorPreservesWrappedBodyAndHeaders(t *testing.T) {
 	}
 }
 
+func TestCodexWebsocketErrorRecoveryUsesCodeAndStatus(t *testing.T) {
+	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+	tests := []struct {
+		name       string
+		payload    string
+		dropReason string
+		mode       websocketDropMode
+	}{
+		{"previous response", `{"type":"error","status":400,"error":{"code":"previous_response_not_found"}}`, "transcript_replay", wsDropForRecovery},
+		{"explicit prompt error", `{"type":"error","status":400,"error":{"code":"invalid_prompt","message":"No response found for previous_response_id resp_123"}}`, "upstream_error", wsDropNotifyDownstream},
+		{"authentication status", `{"type":"error","status":401,"error":{"message":"No response found for previous_response_id resp_123"}}`, "upstream_unauthorized", wsDropQuiet},
+		{"connection limit", `{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached"}}`, "transcript_replay", wsDropForRecovery},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := []byte(tt.payload)
+			failure, ok := parseCodexWebsocketTerminalFailure(payload, false)
+			if !ok {
+				t.Fatal("expected a terminal failure")
+			}
+			turnErr, reason, mode := failure.resolveTurn(ctx, payload, wsDropNotifyDownstream)
+			if reason != tt.dropReason || mode != tt.mode {
+				t.Fatalf("drop = (%s, %d), want (%s, %d)", reason, mode, tt.dropReason, tt.mode)
+			}
+			if cliproxyexecutor.IsUpstreamWebsocketReplayRequired(turnErr) != (tt.mode == wsDropForRecovery) {
+				t.Fatalf("unexpected error for drop mode %d: %v", tt.mode, turnErr)
+			}
+		})
+	}
+}
+
+func TestCodexWebsocketRequestNeedsTranscriptReplayOnReset(t *testing.T) {
+	if !codexWebsocketRequestNeedsTranscriptReplayOnReset([]byte(`{"previous_response_id":"resp-1","input":[]}`)) {
+		t.Fatalf("expected previous_response_id request to require transcript replay")
+	}
+	if codexWebsocketRequestNeedsTranscriptReplayOnReset([]byte(`{"input":[]}`)) {
+		t.Fatalf("request without previous_response_id must not require transcript replay")
+	}
+	if codexWebsocketRequestNeedsTranscriptReplayOnReset([]byte(`{"previous_response_id":" ","input":[]}`)) {
+		t.Fatalf("blank previous_response_id must not require transcript replay")
+	}
+}
+
 func TestApplyCodexHeadersUsesConfigUserAgentForOAuth(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
 	if err != nil {
@@ -1771,7 +3457,7 @@ func TestApplyCodexHeadersDefaultsToCodexCloaking(t *testing.T) {
 		"Originator": []string{"client-origin"},
 	}
 
-	applyCodexHeadersFromSources(req, auth, "api-key", false, cfg, ginHeaders)
+	applyCodexHeaders(req, auth, "api-key", false, cfg, ginHeaders)
 
 	if got := req.Header.Get("User-Agent"); got != codexUserAgent {
 		t.Fatalf("User-Agent = %q, want %q", got, codexUserAgent)
@@ -1840,7 +3526,7 @@ func TestApplyCodexWebsocketHeaders_EmptyAPIKey_OmitsAuthorizationAndOAuthHeader
 			BetaFeatures: "oauth-beta",
 		},
 	}
-	headers := applyCodexWebsocketHeaders(context.Background(), nil, auth, "", cfg, false)
+	headers := applyCodexWebsocketHeaders(context.Background(), nil, auth, "", cfg, false, nil)
 	if got := headers.Get("Authorization"); got != "" {
 		t.Fatalf("Authorization = %q, want empty for empty API key", got)
 	}
@@ -1858,46 +3544,15 @@ func TestApplyCodexWebsocketHeaders_EmptyAPIKey_OmitsAuthorizationAndOAuthHeader
 	}
 }
 
-func TestApplyModelHeaderOverridesFromModelConfig(t *testing.T) {
-	const wantUA = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	cfg := &config.Config{
-		CodexHeaderDefaults: config.CodexHeaderDefaults{
-			UserAgent: "config-ua",
-		},
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{"email": "user@example.com"},
-	}
-
-	applyCodexHeaders(req, auth, "oauth-token", true, cfg)
-	applyModelHeaderOverrides(req.Header, "gpt-5.6-luna")
-
-	if got := req.Header.Get("User-Agent"); got != wantUA {
-		t.Fatalf("User-Agent = %q, want %q", got, wantUA)
-	}
-	if got := codexSessionHeaderValue(req.Header); got == "" {
-		t.Fatal("expected Session_id to be set for Mac OS User-Agent override")
-	}
-
-	applyModelHeaderOverrides(req.Header, "gpt-5.4")
-	if got := req.Header.Get("User-Agent"); got != wantUA {
-		t.Fatalf("User-Agent after no-op override = %q, want %q", got, wantUA)
-	}
-}
-
 func TestApplyModelHeaderOverridesMultipleHeaders(t *testing.T) {
+	const modelUA = "test-client/1.0 (Mac OS)"
 	reg := registry.GetGlobalRegistry()
 	clientID := "test-model-header-override"
 	reg.RegisterClient(clientID, "codex", []*registry.ModelInfo{{
 		ID: "test-override-headers-model",
 		Config: &registry.ModelConfig{
 			OverrideHeader: map[string]string{
-				"user-agent":    "custom-ua/1.0",
+				"user-agent":    modelUA,
 				"originator":    "custom-origin",
 				"x-test-header": "forced-value",
 			},
@@ -1911,15 +3566,83 @@ func TestApplyModelHeaderOverridesMultipleHeaders(t *testing.T) {
 	headers.Set("X-Test-Header", "old-value")
 
 	applyModelHeaderOverrides(headers, "test-override-headers-model")
+	applyModelHeaderOverrides(headers, "test-model-without-header-overrides")
 
-	if got := headers.Get("User-Agent"); got != "custom-ua/1.0" {
-		t.Fatalf("User-Agent = %q, want custom-ua/1.0", got)
+	if got := headers.Get("User-Agent"); got != modelUA {
+		t.Fatalf("User-Agent = %q, want %q", got, modelUA)
+	}
+	if got := codexSessionHeaderValue(headers); got != "" {
+		t.Fatalf("session = %q, want empty when the model overrides other headers", got)
 	}
 	if got := headers.Get("Originator"); got != "custom-origin" {
 		t.Fatalf("Originator = %q, want custom-origin", got)
 	}
 	if got := headers.Get("X-Test-Header"); got != "forced-value" {
 		t.Fatalf("X-Test-Header = %q, want forced-value", got)
+	}
+}
+
+func TestFinalizeCodexHeadersPreservesModelOverridePriority(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	clientID := "test-model-metadata-header-override"
+	modelID := "test-metadata-header-override-model"
+	reg.RegisterClient(clientID, "codex", []*registry.ModelInfo{{
+		ID: modelID,
+		Config: &registry.ModelConfig{OverrideHeader: map[string]string{
+			codexTurnStateHeader:     "forced-state",
+			codexResponsesLiteHeader: "false",
+			"X-Codex-Turn-Metadata":  `{"turn_id":"forced-turn"}`,
+			"X-Codex-Window-Id":      "forced-window",
+			"session_id":             "forced-session",
+		}},
+	}})
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	body := []byte(`{"client_metadata":{"session_id":"client-session","x-codex-turn-state":"client-state","ws_request_header_x_openai_internal_codex_responses_lite":"true","x-codex-turn-metadata":"{\"turn_id\":\"client-turn\"}","x-codex-window-id":"client-window"}}`)
+
+	httpHeaders := http.Header{}
+	finalizeCodexHTTPHeaders(context.Background(), httpHeaders, nil, false, body, modelID, nil)
+	if got := httpHeaders.Get(codexTurnStateHeader); got != "forced-state" {
+		t.Fatalf("HTTP %s = %q, want forced-state", codexTurnStateHeader, got)
+	}
+	if got := httpHeaders.Get(codexResponsesLiteHeader); got != "false" {
+		t.Fatalf("HTTP %s = %q, want false", codexResponsesLiteHeader, got)
+	}
+	if got := codexSessionHeaderValue(httpHeaders); got != "forced-session" {
+		t.Errorf("HTTP session = %q, want forced-session", got)
+	}
+
+	websocketHeaders := http.Header{}
+	finalizeCodexWebsocketHeaders(context.Background(), websocketHeaders, nil, false, body, modelID, nil)
+	if got := websocketHeaders.Get("X-Codex-Turn-Metadata"); got != `{"turn_id":"forced-turn"}` {
+		t.Fatalf("WebSocket X-Codex-Turn-Metadata = %q, want forced metadata", got)
+	}
+	if got := websocketHeaders.Get("X-Codex-Window-Id"); got != "forced-window" {
+		t.Fatalf("WebSocket X-Codex-Window-Id = %q, want forced-window", got)
+	}
+	if got := websocketHeaders.Get("Session-Id"); got != "forced-session" {
+		t.Errorf("WebSocket Session-Id = %q, want forced-session", got)
+	}
+}
+
+func TestApplyCodexClientMetadataCompatibilityHeadersOmitsToolNamespaceInventory(t *testing.T) {
+	body := []byte(`{"client_metadata":{"x-codex-turn-metadata":"{\"turn_id\":\"turn-1\",\"sandbox_mode\":\"workspace-write\",\"tool_namespaces_info\":{\"collaboration\":{\"name\":\"collaboration\",\"functions\":{}}}}"}}`)
+	headers := http.Header{}
+
+	applyCodexClientMetadataCompatibilityHeaders(headers, body, nil, nil)
+
+	turnMetadata := headers.Get("X-Codex-Turn-Metadata")
+	if ojson.Get(turnMetadata, "tool_namespaces_info").Exists() {
+		t.Fatalf("tool namespace inventory leaked into compatibility header: %s", turnMetadata)
+	}
+	if gotTurnID := ojson.Get(turnMetadata, "turn_id").String(); gotTurnID != "turn-1" {
+		t.Fatalf("turn_id = %q, want turn-1", gotTurnID)
+	}
+	if gotSandboxMode := ojson.Get(turnMetadata, "sandbox_mode").String(); gotSandboxMode != "workspace-write" {
+		t.Fatalf("sandbox_mode = %q, want workspace-write", gotSandboxMode)
+	}
+	if !ojson.GetBytes(body, "client_metadata.x-codex-turn-metadata").Exists() {
+		t.Fatal("request body metadata was removed")
 	}
 }
 
@@ -2074,6 +3797,76 @@ func TestCodexWebsocketHandshakeFailureReleasesSessionRequestLock(t *testing.T) 
 	}
 }
 
+func TestParseCodexWebsocketResponseFailedInfersStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		payload  string
+		wantCode int
+	}{
+		{
+			name:     "usage limit reached maps to 429",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"type":"usage_limit_reached","message":"usage limit reached"}}}`,
+			wantCode: http.StatusTooManyRequests,
+		},
+		{
+			name:     "model capacity maps to 429",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"message":"The selected model is at capacity. Please try a different model."}}}`,
+			wantCode: http.StatusTooManyRequests,
+		},
+		{
+			name:     "rate limit error maps to 429",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"too many requests"}}}`,
+			wantCode: http.StatusTooManyRequests,
+		},
+		{
+			name:     "insufficient quota maps to 429",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"code":"insufficient_quota","message":"quota exceeded"}}}`,
+			wantCode: http.StatusTooManyRequests,
+		},
+		{
+			name:     "authentication error maps to 401",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"type":"authentication_error","message":"expired token"}}}`,
+			wantCode: http.StatusUnauthorized,
+		},
+		{
+			name:     "context length exceeded maps to 400",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"code":"context_length_exceeded","message":"context too large"}}}`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "invalid prompt maps to 400",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"code":"invalid_prompt","message":"invalid prompt"}}}`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "bio policy maps to 400",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"code":"bio_policy","message":"biological policy rejection"}}}`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "cyber policy maps to 400",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"code":"cyber_policy","message":"cyber policy rejection"}}}`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "misalignment policy maps to 400",
+			payload:  `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"code":"misalignment_policy_violation","message":"misalignment policy rejection"}}}`,
+			wantCode: http.StatusBadRequest,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			failure, ok := parseCodexWebsocketTerminalFailure([]byte(tt.payload), false)
+			if !ok {
+				t.Fatalf("parseCodexWebsocketTerminalFailure returned ok=false for %s: %s", tt.name, tt.payload)
+			}
+			if got := failure.upstreamErr.StatusCode(); got != tt.wantCode {
+				t.Fatalf("StatusCode() = %d, want %d for %s: %s", got, tt.wantCode, tt.name, tt.payload)
+			}
+		})
+	}
+}
+
 type terminalFailureLifecycle struct {
 	active atomic.Bool
 	ends   atomic.Int32
@@ -2091,6 +3884,97 @@ func (l *terminalFailureLifecycle) End(string) {
 	l.active.Store(false)
 }
 func (*terminalFailureLifecycle) Retain() {}
+
+func TestCodexWebsocketReplayableTerminalPreservesRetainedLifecycle(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "top-level previous response missing",
+			payload: `{"type":"error","status":400,"error":{"code":"previous_response_not_found","message":"previous response missing"}}`,
+		},
+		{
+			name:    "response failed previous response missing",
+			payload: `{"type":"response.failed","response":{"status":"failed","error":{"code":"previous_response_not_found","message":"previous response missing"}}}`,
+		},
+		{
+			name:    "websocket connection limit reached",
+			payload: `{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached","message":"too many websocket connections"}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+				if errUpgrade != nil {
+					t.Errorf("upgrade websocket: %v", errUpgrade)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				if _, _, errRead := conn.ReadMessage(); errRead != nil {
+					return
+				}
+				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(tt.payload)); errWrite != nil {
+					t.Errorf("write terminal payload: %v", errWrite)
+					return
+				}
+				<-release
+			}))
+			defer server.Close()
+			defer close(release)
+
+			exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+			exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+			lifecycle := newTerminalFailureLifecycle()
+			sessionID := "replayable-terminal-" + strings.ReplaceAll(tt.name, " ", "-")
+			auth := &cliproxyauth.Auth{ID: "auth-a", Provider: "codex", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+			req := cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":"hello"}]}`)}
+			opts := cliproxyexecutor.Options{
+				SourceFormat:       sdktranslator.FormatOpenAIResponse,
+				ResponseFormat:     sdktranslator.FormatOpenAIResponse,
+				ExecutionLifecycle: lifecycle,
+				Metadata: map[string]any{
+					cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
+				},
+			}
+
+			ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+			result, errExecute := exec.ExecuteStream(ctx, auth, req, opts)
+			if errExecute != nil {
+				t.Fatalf("ExecuteStream() error = %v", errExecute)
+			}
+			chunk, ok := <-result.Chunks
+			if !ok || len(chunk.Payload) == 0 || chunk.Err != nil || chunk.ResultErr == nil {
+				t.Fatalf("terminal chunk = payload:%s err:%v result_err:%v", chunk.Payload, chunk.Err, chunk.ResultErr)
+			}
+			if !cliproxyexecutor.IsUpstreamWebsocketReplayRequired(chunk.ResultErr) {
+				t.Fatalf("terminal error = %T %v, want replay-required marker", chunk.ResultErr, chunk.ResultErr)
+			}
+			var requestScoped interface{ IsRequestScoped() bool }
+			if !errors.As(chunk.ResultErr, &requestScoped) || !requestScoped.IsRequestScoped() {
+				t.Fatalf("terminal error = %T %v, want request-scoped marker", chunk.ResultErr, chunk.ResultErr)
+			}
+			if _, open := <-result.Chunks; open {
+				t.Fatal("stream remained open after replayable terminal")
+			}
+			if !lifecycle.active.Load() || lifecycle.ends.Load() != 0 {
+				t.Fatalf("retained lifecycle active=%t ends=%d, want active with zero ends", lifecycle.active.Load(), lifecycle.ends.Load())
+			}
+			if got := exec.UpstreamGeneration(sessionID); got != 1 {
+				t.Fatalf("upstream generation = %d, want 1", got)
+			}
+
+			exec.CloseExecutionSession(sessionID)
+			if lifecycle.active.Load() || lifecycle.ends.Load() != 1 {
+				t.Fatalf("closed lifecycle active=%t ends=%d, want inactive with one end", lifecycle.active.Load(), lifecycle.ends.Load())
+			}
+		})
+	}
+}
 
 func TestCodexWebsocketTerminalFailureInvalidatesRetainedLifecycle(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -2562,63 +4446,6 @@ func TestCodexWebsocketsExecuteStreamHandshakeUsageLimitReachedSetsRetryAfter(t 
 	}
 	if got := *retryable.RetryAfter(); got != 120*time.Second {
 		t.Fatalf("RetryAfter = %v, want 120s", got)
-	}
-}
-
-func TestCodexWebsocketZeroTokenIncompleteReleasesSessionRequestLock(t *testing.T) {
-	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, errUpgrade := upgrader.Upgrade(w, r, nil)
-		if errUpgrade != nil {
-			t.Errorf("upgrade websocket: %v", errUpgrade)
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		if _, _, errRead := conn.ReadMessage(); errRead != nil {
-			return
-		}
-		terminal := []byte(`{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":10,"output_tokens":0,"total_tokens":10}}}`)
-		_ = conn.WriteMessage(websocket.TextMessage, terminal)
-	}))
-	defer server.Close()
-
-	exec := NewCodexWebsocketsExecutor(&config.Config{
-		Codex: config.CodexConfig{
-			StreamBootstrapBuffering: true,
-		},
-		SDKConfig: config.SDKConfig{
-			DisableImageGeneration: config.DisableImageGenerationAll,
-		},
-	})
-	exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
-	auth := &cliproxyauth.Auth{ID: "auth-a", Provider: "codex", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
-	req := cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":"hello"}]}`)}
-	opts := cliproxyexecutor.Options{
-		SourceFormat:   sdktranslator.FromString("openai-response"),
-		ResponseFormat: sdktranslator.FromString("openai-response"),
-		Metadata: map[string]any{
-			cliproxyexecutor.ExecutionSessionMetadataKey: "zero-token-session",
-		},
-	}
-
-	result, errExecute := exec.ExecuteStream(context.Background(), auth, req, opts)
-	if errExecute == nil && result != nil {
-		for chunk := range result.Chunks {
-			_ = chunk
-		}
-	}
-
-	sess := exec.getOrCreateSession("zero-token-session")
-	acquired := make(chan struct{})
-	go func() {
-		sess.reqMu.Lock()
-		defer sess.reqMu.Unlock()
-		close(acquired)
-	}()
-	select {
-	case <-acquired:
-	case <-time.After(time.Second):
-		t.Fatal("failed to acquire session request lock after zero-token incomplete failure")
 	}
 }
 
@@ -3161,8 +4988,7 @@ func TestCodexWebsockets_ChunkedWriteAllowsPongInterleaving(t *testing.T) {
 	}
 	defer func() { testWebsocketWriteChunkHook = nil }()
 
-	// Large message that spans multiple 32KB chunks (128KB total).
-	largeContent := strings.Repeat("A", 128*1024)
+	payload := []byte(`{"type":"response.create","input":"` + strings.Repeat("A", 128*1024) + `"}`)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -3238,8 +5064,8 @@ func TestCodexWebsockets_ChunkedWriteAllowsPongInterleaving(t *testing.T) {
 			return
 		}
 
-		if len(totalMsg) < 128*1024 {
-			t.Errorf("total received payload too short: %d bytes", len(totalMsg))
+		if !bytes.Equal(totalMsg, payload) {
+			t.Errorf("received a different payload (%d bytes)", len(totalMsg))
 			return
 		}
 
@@ -3256,17 +5082,14 @@ func TestCodexWebsockets_ChunkedWriteAllowsPongInterleaving(t *testing.T) {
 	}
 	defer func() { _ = clientConn.Close() }()
 
-	sess := &codexWebsocketSession{sessionID: "session-chunked-test"}
+	sess := &codexWebsocketSession{sessionID: "session-chunked-test", conn: clientConn}
 	sess.configureConn(clientConn)
 	_ = sess.activate(clientConn)
 	exec := NewCodexWebsocketsExecutor(&config.Config{})
 	go exec.readUpstreamLoop(sess, clientConn)
 
-	// Write 128KB message through production sess.writeMessage path:
-	payload := []byte(largeContent)
-	errWrite := sess.writeMessage(clientConn, websocket.TextMessage, payload)
-	if errWrite != nil {
-		t.Fatalf("writeMessage failed: %v", errWrite)
+	if errWrite := writeCodexWebsocketMessage(sess, clientConn, payload); errWrite != nil {
+		t.Fatalf("write websocket request: %v", errWrite)
 	}
 
 	select {
@@ -3592,6 +5415,86 @@ func TestCodexWebsocketReconnectUpgradeRejectionRecordedWhenRequestLogDisabled(t
 			initRendered := string(initVal.(logging.DeferredAPIResponse).RenderAPIResponse())
 			if !strings.Contains(initRendered, "Status: 101") || strings.Contains(initRendered, "Error: dial:") {
 				t.Fatalf("initial handshake response must contain only upstream details:\n%s", initRendered)
+			}
+		})
+	}
+}
+
+func TestCodexWebsocketErrorStatusClassifiesStatuslessHeaderlessKnownCodes(t *testing.T) {
+	limitPayload := []byte(`{"type":"error","error":{"code":"websocket_connection_limit_reached","message":"limit reached"}}`)
+	limitErr, ok := parseCodexWebsocketError(limitPayload)
+	if !ok {
+		t.Fatal("expected statusless/headerless websocket_connection_limit_reached to be classified")
+	}
+	if got := statusCodeFromTestError(t, limitErr); got != http.StatusTooManyRequests {
+		t.Fatalf("connection limit status = %d, want %d", got, http.StatusTooManyRequests)
+	}
+	if retryErr, ok := limitErr.(interface{ RetryAfter() *time.Duration }); !ok || retryErr.RetryAfter() == nil || *retryErr.RetryAfter() != 0 {
+		t.Fatalf("connection limit RetryAfter = %#v, want immediate 0s retry", limitErr)
+	}
+
+	prevNotFoundPayload := []byte(`{"type":"error","error":{"code":"previous_response_not_found","message":"Previous response not found"}}`)
+	prevErr, ok := parseCodexWebsocketError(prevNotFoundPayload)
+	if !ok {
+		t.Fatal("expected statusless/headerless previous_response_not_found to be classified")
+	}
+	if got := statusCodeFromTestError(t, prevErr); got != http.StatusBadRequest {
+		t.Fatalf("previous_response_not_found status = %d, want %d", got, http.StatusBadRequest)
+	}
+}
+
+func TestFinalizeCodexHeadersSIWCAndOperatorPrecedence(t *testing.T) {
+	body := []byte(`{"client_metadata":{"x-codex-window-id":"meta-window","x-codex-turn-metadata":"{\"tool_namespaces_info\":{\"a\":1},\"turn\":\"t1\"}","session_id":"meta-session","x-codex-turn-state":"meta-state"}}`)
+	t.Run("siwc_skips_chatgpt_client_metadata_headers", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{Provider: "codex"}
+		httpHeaders := http.Header{"Session-Id": []string{"siwc-session"}}
+		finalizeCodexHTTPHeaders(context.Background(), httpHeaders, auth, true, body, "gpt-5-codex", nil)
+		if got := httpHeaders.Get("Session-Id"); got != "siwc-session" {
+			t.Fatalf("HTTP SIWC Session-Id = %q, want siwc-session", got)
+		}
+		if got := httpHeaders.Get("X-Codex-Window-Id"); got != "" {
+			t.Fatalf("HTTP SIWC X-Codex-Window-Id = %q, want empty", got)
+		}
+		if got := httpHeaders.Get("X-Codex-Turn-Metadata"); got != "" {
+			t.Fatalf("HTTP SIWC X-Codex-Turn-Metadata = %q, want empty", got)
+		}
+
+		wsHeaders := http.Header{"Session-Id": []string{"siwc-session"}}
+		finalizeCodexWebsocketHeaders(context.Background(), wsHeaders, auth, true, body, "gpt-5-codex", nil)
+		if got := wsHeaders.Get("Session-Id"); got != "siwc-session" {
+			t.Fatalf("WS SIWC Session-Id = %q, want siwc-session", got)
+		}
+		if got := wsHeaders.Get("X-Codex-Window-Id"); got != "" {
+			t.Fatalf("WS SIWC X-Codex-Window-Id = %q, want empty", got)
+		}
+	})
+
+	for _, sessionHeader := range []string{"Session-Id", "Session_id"} {
+		t.Run(sessionHeader, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := &config.Config{}
+			client := http.Header{"Session-Id": {"client-session"}, "X-Route": {"operator-session"}}
+			auth := &cliproxyauth.Auth{Provider: "codex", Attributes: map[string]string{
+				"header:X-Codex-Window-Id": "operator-window",
+				"header:" + sessionHeader:  "$X-Route",
+			}}
+			req := &http.Request{Header: http.Header{"Session-Id": {"cache-session"}}}
+			ws := req.Header.Clone()
+			applyCodexHeaders(req, auth, "token", true, cfg, client)
+			finalizeCodexHTTPHeaders(ctx, req.Header, auth, false, body, "", client)
+			ws = applyCodexWebsocketHeaders(ctx, ws, auth, "token", cfg, true, client)
+			finalizeCodexWebsocketHeaders(ctx, ws, auth, false, body, "", client)
+			for transport, headers := range map[string]http.Header{"HTTP": req.Header, "WS": ws} {
+				if got := headers.Get("X-Codex-Window-Id"); got != "operator-window" {
+					t.Errorf("%s X-Codex-Window-Id = %q, want operator-window", transport, got)
+				}
+				if got, alias := headers.Get("Session-Id"), headers.Get("Session_id"); got != "operator-session" || alias != "" {
+					t.Errorf("%s Session-Id = %q, Session_id = %q, want only Session-Id = operator-session", transport, got, alias)
+				}
+				turnMeta := headers.Get("X-Codex-Turn-Metadata")
+				if ojson.Get(turnMeta, "tool_namespaces_info").Exists() || ojson.Get(turnMeta, "turn").String() != "t1" {
+					t.Errorf("%s turn metadata = %s, want only turn t1", transport, turnMeta)
+				}
 			}
 		})
 	}

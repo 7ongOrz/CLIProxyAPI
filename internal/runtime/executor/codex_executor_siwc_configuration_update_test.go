@@ -21,6 +21,12 @@ import (
 // rules must drop every such item and promote the last nonempty effort into
 // the top-level reasoning.effort even though that invalidates the prompt cache.
 func TestStripCodexSIWCUnsupportedFieldsConfigurationUpdates(t *testing.T) {
+	strip := func(body string) *ojson.Doc {
+		req := cliproxyexecutor.Request{Payload: []byte(body)}
+		doc := ojson.NewDoc(req.Payload)
+		stripCodexSIWCUnsupportedFieldsDoc(doc, req)
+		return doc
+	}
 	for _, tc := range []struct {
 		name       string
 		body       string
@@ -77,40 +83,40 @@ func TestStripCodexSIWCUnsupportedFieldsConfigurationUpdates(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := stripCodexSIWCUnsupportedFields([]byte(tc.body), false)
-			if input := ojson.GetBytes(got, "input").Raw; input != tc.wantInput {
-				t.Fatalf("input = %s, want %s; body=%s", input, tc.wantInput, got)
+			got := strip(tc.body)
+			if input := got.Get("input").Raw; input != tc.wantInput {
+				t.Fatalf("input = %s, want %s; body=%s", input, tc.wantInput, got.String())
 			}
-			if effort := ojson.GetBytes(got, "reasoning.effort").String(); effort != tc.wantEffort {
-				t.Fatalf("reasoning.effort = %q, want %q; body=%s", effort, tc.wantEffort, got)
+			if effort := got.Get("reasoning.effort").String(); effort != tc.wantEffort {
+				t.Fatalf("reasoning.effort = %q, want %q; body=%s", effort, tc.wantEffort, got.String())
 			}
 		})
 	}
 
 	t.Run("summary and other reasoning fields are preserved", func(t *testing.T) {
 		body := `{"reasoning":{"effort":"medium","summary":"auto","other":7},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"user","content":"hi"}]}`
-		got := stripCodexSIWCUnsupportedFields([]byte(body), false)
-		if summary := ojson.GetBytes(got, "reasoning.summary").String(); summary != "auto" {
-			t.Fatalf("reasoning.summary = %q, want auto; body=%s", summary, got)
+		got := strip(body)
+		if summary := got.Get("reasoning.summary").String(); summary != "auto" {
+			t.Fatalf("reasoning.summary = %q, want auto; body=%s", summary, got.String())
 		}
-		if other := ojson.GetBytes(got, "reasoning.other").Int(); other != 7 {
-			t.Fatalf("reasoning.other = %d, want 7; body=%s", other, got)
+		if other := got.Get("reasoning.other").Int(); other != 7 {
+			t.Fatalf("reasoning.other = %d, want 7; body=%s", other, got.String())
 		}
 	})
 
 	t.Run("nonarray input remains untouched", func(t *testing.T) {
 		body := `{"reasoning":{"effort":"medium"},"input":{"type":"configuration_update","reasoning":{"effort":"high"}}}`
-		got := stripCodexSIWCUnsupportedFields([]byte(body), false)
-		if string(got) != body {
-			t.Fatalf("body changed: got %s, want %s", got, body)
+		got := strip(body)
+		if got.String() != body {
+			t.Fatalf("body changed: got %s, want %s", got.String(), body)
 		}
 	})
 
 	t.Run("payload without updates is byte identical", func(t *testing.T) {
 		body := `{"reasoning":{"effort":"medium"},"input":[{"role":"user","content":"hi"}]}`
-		got := stripCodexSIWCUnsupportedFields([]byte(body), false)
-		if string(got) != body {
-			t.Fatalf("body changed: got %s, want %s", got, body)
+		got := strip(body)
+		if got.String() != body {
+			t.Fatalf("body changed: got %s, want %s", got.String(), body)
 		}
 	})
 }
@@ -319,7 +325,7 @@ func TestCodexWebsocketsPrepareStreamUseSIWCKeepsSuffixEffort(t *testing.T) {
 	prepared, err := executor.prepareCodexWebsocketStream(context.Background(), codexSIWCAuthForUpdateTest("http://127.0.0.1:1"), cliproxyexecutor.Request{
 		Model:   "gpt-6-astra(xhigh)",
 		Payload: []byte(codexSIWCUpdatePayload),
-	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response")})
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response")}, newEphemeralCodexWebsocketSession())
 	if err != nil {
 		t.Fatalf("prepareCodexWebsocketStream error: %v", err)
 	}

@@ -14,176 +14,119 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func normalizeResponsesWebsocketRequest(rawJSON []byte, lastRequest []byte, lastResponseOutput []byte) ([]byte, []byte, *interfaces.ErrorMessage) {
-	return normalizeResponsesWebsocketRequestWithMode(rawJSON, lastRequest, lastResponseOutput, true, true)
-}
-
-func normalizeResponsesWebsocketRequestWithMode(rawJSON []byte, lastRequest []byte, lastResponseOutput []byte, allowIncrementalInputWithPreviousResponseID bool, allowCompactionReplayBypass bool) ([]byte, []byte, *interfaces.ErrorMessage) {
-	return normalizeResponsesWebsocketRequestWithLastResponseID(rawJSON, lastRequest, lastResponseOutput, "", allowIncrementalInputWithPreviousResponseID, allowCompactionReplayBypass)
-}
-
-func normalizeResponsesWebsocketRequestWithLastResponseID(rawJSON []byte, lastRequest []byte, lastResponseOutput []byte, lastResponseID string, allowIncrementalInputWithPreviousResponseID bool, allowCompactionReplayBypass bool) ([]byte, []byte, *interfaces.ErrorMessage) {
-	return normalizeResponsesWebsocketRequestWithIncrementalState(rawJSON, lastRequest, lastResponseOutput, lastResponseID, nil, allowIncrementalInputWithPreviousResponseID, allowCompactionReplayBypass)
-}
-
-func normalizeResponsesWebsocketRequestWithIncrementalState(rawJSON []byte, lastRequest []byte, lastResponseOutput []byte, lastResponseID string, lastResponsePendingToolCallIDs []string, allowIncrementalInputWithPreviousResponseID bool, allowCompactionReplayBypass bool) ([]byte, []byte, *interfaces.ErrorMessage) {
-	requestType := strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, "type").String())
+func normalizeResponsesWebsocketRequest(rawJSON []byte, lastRequest []byte, lastResponseOutput []byte, allowCompactionReplayBypass bool) ([]byte, *interfaces.ErrorMessage) {
+	requestType := strings.TrimSpace(ojson.GetBytes(rawJSON, "type").String())
 	switch requestType {
 	case wsRequestTypeCreate:
-		// log.Infof("responses websocket: response.create request")
 		if len(lastRequest) == 0 {
-			return normalizeResponseCreateRequest(rawJSON)
+			return normalizeResponseCreateRequest(ojson.NewDoc(rawJSON), nil, allowCompactionReplayBypass)
 		}
-		return normalizeResponseSubsequentRequest(rawJSON, lastRequest, lastResponseOutput, lastResponseID, lastResponsePendingToolCallIDs, allowIncrementalInputWithPreviousResponseID, allowCompactionReplayBypass)
+		return normalizeResponseSubsequentRequest(rawJSON, lastRequest, lastResponseOutput, allowCompactionReplayBypass)
 	case wsRequestTypeAppend:
-		// log.Infof("responses websocket: response.append request")
-		return normalizeResponseSubsequentRequest(rawJSON, lastRequest, lastResponseOutput, lastResponseID, lastResponsePendingToolCallIDs, allowIncrementalInputWithPreviousResponseID, allowCompactionReplayBypass)
+		return normalizeResponseSubsequentRequest(rawJSON, lastRequest, lastResponseOutput, allowCompactionReplayBypass)
 	default:
-		return nil, lastRequest, &interfaces.ErrorMessage{
+		return nil, &interfaces.ErrorMessage{
 			StatusCode: http.StatusBadRequest,
 			Error:      fmt.Errorf("unsupported websocket request type: %s", requestType),
 		}
 	}
 }
 
-func normalizeResponseCreateRequestDoc(doc *ojson.Doc) ([]byte, []byte, *interfaces.ErrorMessage) {
+func normalizeResponseCreateRequest(doc *ojson.Doc, lastRequest []byte, allowCompactionReplayBypass bool) ([]byte, *interfaces.ErrorMessage) {
 	input := doc.Get("input")
 	if input.Exists() && !input.IsArray() {
-		return nil, nil, &interfaces.ErrorMessage{
+		return nil, &interfaces.ErrorMessage{
 			StatusCode: http.StatusBadRequest,
 			Error:      fmt.Errorf("websocket request requires array field: input"),
 		}
 	}
 
-	_ = doc.Delete("type")
-	_ = doc.Set("stream", true)
+	if inputContainsFullTranscript(input) && !allowCompactionReplayBypass {
+		return nil, responsesWebsocketUnsupportedCompactionReplayError()
+	}
+	normalizeResponseTranscriptReplacementDoc(doc, lastRequest)
 	if !input.Exists() {
 		_ = doc.SetRawBytes("input", []byte("[]"))
 	}
 
 	modelName := strings.TrimSpace(doc.Get("model").String())
 	if modelName == "" {
-		return nil, nil, &interfaces.ErrorMessage{
+		return nil, &interfaces.ErrorMessage{
 			StatusCode: http.StatusBadRequest,
 			Error:      fmt.Errorf("missing model in response.create request"),
 		}
 	}
-	normalized := doc.Bytes()
-	return normalized, bytes.Clone(normalized), nil
+	return doc.Bytes(), nil
 }
 
-func normalizeResponseCreateRequest(rawJSON []byte) ([]byte, []byte, *interfaces.ErrorMessage) {
-	return normalizeResponseCreateRequestDoc(ojson.NewDoc(rawJSON))
-}
-
-func normalizeResponseCreateTranscriptReplacement(rawJSON []byte, lastRequest []byte) ([]byte, []byte, *interfaces.ErrorMessage) {
-	doc := ojson.NewDoc(rawJSON)
-	normalizeResponseTranscriptReplacementDoc(doc, lastRequest)
-	return normalizeResponseCreateRequestDoc(doc)
-}
-
-func normalizeResponseSubsequentRequest(rawJSON []byte, lastRequest []byte, lastResponseOutput []byte, lastResponseID string, lastResponsePendingToolCallIDs []string, allowIncrementalInputWithPreviousResponseID bool, allowCompactionReplayBypass bool) ([]byte, []byte, *interfaces.ErrorMessage) {
+func normalizeResponseSubsequentRequest(rawJSON []byte, lastRequest []byte, lastResponseOutput []byte, allowCompactionReplayBypass bool) ([]byte, *interfaces.ErrorMessage) {
 	if len(lastRequest) == 0 {
-		return nil, lastRequest, &interfaces.ErrorMessage{
+		return nil, &interfaces.ErrorMessage{
 			StatusCode: http.StatusBadRequest,
 			Error:      fmt.Errorf("websocket request received before response.create"),
 		}
 	}
 
-	nextInput := ojson.GetBytesNoCopy(rawJSON, "input")
-	if !nextInput.Exists() || !nextInput.IsArray() {
-		return nil, lastRequest, &interfaces.ErrorMessage{
-			StatusCode: http.StatusBadRequest,
-			Error:      fmt.Errorf("websocket request requires array field: input"),
-		}
-	}
-
-	// Compaction can cause clients to replace local websocket history with a new
-	// compact transcript on the next `response.create`. When the input already
-	// contains historical model output items, treating it as an incremental append
-	// duplicates stale turn-state and can leave late orphaned function_call items.
-	if shouldReplaceWebsocketTranscript(rawJSON, nextInput) {
-		normalized := normalizeResponseTranscriptReplacement(rawJSON, lastRequest)
-		return normalized, bytes.Clone(normalized), nil
-	}
-
-	// A request without previous_response_id that leaves the last response's tool
-	// calls unanswered cannot extend that response: appending it to the stale turn
-	// would send those function_call items without outputs. Treat it as a
-	// replacement transcript in every upstream mode (e.g. a client-side compaction
-	// summary that carries no compaction markers).
-	prev := strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, "previous_response_id").String())
-	if prev == "" && !inputSatisfiesPendingToolCalls(nextInput, lastResponsePendingToolCallIDs) {
-		normalized := normalizeResponseTranscriptReplacement(rawJSON, lastRequest)
-		return normalized, bytes.Clone(normalized), nil
-	}
-
-	// Websocket v2 mode uses response.create with previous_response_id + incremental input.
-	// Do not expand it into a full input transcript; upstream expects the incremental payload.
-	if allowIncrementalInputWithPreviousResponseID {
-		if prev == "" {
-			prev = strings.TrimSpace(lastResponseID)
-		}
-		if prev != "" {
-			doc := ojson.NewDoc(rawJSON)
-			_ = doc.Delete("type")
-			_ = doc.Set("previous_response_id", prev)
-			if !doc.Get("model").Exists() {
-				modelName := strings.TrimSpace(ojson.GetBytesNoCopy(lastRequest, "model").String())
-				if modelName != "" {
-					_ = doc.Set("model", modelName)
-				}
-			}
-			if !doc.Get("instructions").Exists() {
-				instructions := ojson.GetBytesNoCopy(lastRequest, "instructions")
-				if instructions.Exists() {
-					_ = doc.SetRawBytes("instructions", []byte(instructions.Raw))
-				}
-			}
-			_ = doc.Set("stream", true)
-			normalized := doc.Bytes()
-			return normalized, bytes.Clone(normalized), nil
-		}
-	}
-
-	// When the client sends a compact replay for a downstream that can consume it
-	// directly, the input already carries the canonical history. In that case,
-	// skip merging with stale lastRequest/lastResponseOutput to avoid breaking
-	// function_call / function_call_output pairings.
-	// See: https://github.com/router-for-me/CLIProxyAPI/issues/2207
-	var mergedInput []byte
-	if allowCompactionReplayBypass && inputContainsFullTranscript(nextInput) {
-		log.Infof("responses websocket: full transcript detected, skipping stale merge (input items=%d)", len(nextInput.Array()))
-		mergedInput = []byte(nextInput.Raw)
-	} else {
-		appendInputRaw := nextInput.Raw
-		if inputContainsFullTranscript(nextInput) {
-			appendInputRaw = inputWithoutCompactionItems(nextInput)
-		}
-
-		var errMerge error
-		mergedInput, errMerge = mergeResponsesWebsocketInput(lastRequest, lastResponseOutput, appendInputRaw)
-		if errMerge != nil {
-			return nil, lastRequest, &interfaces.ErrorMessage{
-				StatusCode: http.StatusBadRequest,
-				Error:      errMerge,
-			}
-		}
+	nextInput, errInput := responsesWebsocketFollowupInput(rawJSON)
+	if errInput != nil {
+		return nil, errInput
 	}
 
 	doc := ojson.NewDoc(rawJSON)
-	normalizeResponseTranscriptReplacementDoc(doc, lastRequest)
-	if errSet := doc.SetRawBytes("input", mergedInput); errSet != nil {
-		return nil, lastRequest, &interfaces.ErrorMessage{
-			StatusCode: http.StatusBadRequest,
-			Error:      fmt.Errorf("failed to merge websocket input: %w", errSet),
+	if inputContainsFullTranscript(nextInput) {
+		if !allowCompactionReplayBypass {
+			return nil, responsesWebsocketUnsupportedCompactionReplayError()
+		}
+		log.Infof("responses websocket: full transcript detected, skipping stale merge (input items=%d)", len(nextInput.Array()))
+	} else if !shouldReplaceWebsocketTranscript(rawJSON, nextInput, lastRequest, lastResponseOutput) {
+		mergedInput, errMerge := mergeResponsesWebsocketInput(lastRequest, lastResponseOutput, nextInput.Array())
+		if errMerge != nil {
+			return nil, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errMerge}
+		}
+		if errSet := doc.SetRawBytes("input", mergedInput); errSet != nil {
+			return nil, &interfaces.ErrorMessage{
+				StatusCode: http.StatusBadRequest,
+				Error:      fmt.Errorf("failed to merge websocket input: %w", errSet),
+			}
 		}
 	}
-	normalized := doc.Bytes()
-	return normalized, normalized, nil
+	normalizeResponseTranscriptReplacementDoc(doc, lastRequest)
+	return doc.Bytes(), nil
 }
 
-func shouldReplaceWebsocketTranscript(rawJSON []byte, nextInput ojson.Result) bool {
+func responsesWebsocketUnsupportedCompactionReplayError() *interfaces.ErrorMessage {
+	return &interfaces.ErrorMessage{
+		StatusCode: http.StatusBadRequest,
+		Error:      fmt.Errorf("selected upstream does not support compacted transcript replay"),
+	}
+}
+
+func responsesWebsocketSnapshotWithoutCompactionTriggers(payload []byte) []byte {
+	input := ojson.GetBytesNoCopy(payload, "input")
+	if !input.IsArray() {
+		return bytes.Clone(payload)
+	}
+	items := input.Array()
+	filtered := make([]string, 0, len(items))
+	removed := false
+	for _, item := range items {
+		if strings.TrimSpace(item.Get("type").String()) == "compaction_trigger" {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, item.Raw)
+	}
+	if !removed {
+		return bytes.Clone(payload)
+	}
+	doc := ojson.NewDoc(payload)
+	if errSet := doc.SetRawBytes("input", []byte("["+strings.Join(filtered, ",")+"]")); errSet != nil {
+		return bytes.Clone(payload)
+	}
+	return doc.Bytes()
+}
+
+func shouldReplaceWebsocketTranscript(rawJSON []byte, nextInput ojson.Result, lastRequest, lastResponseOutput []byte) bool {
 	var fieldsBuf [2]ojson.Result
 	fields := ojson.GetManyBytesNoCopy(fieldsBuf[:0], rawJSON, "type", "previous_response_id")
 	requestType := strings.TrimSpace(fields[0].String())
@@ -194,24 +137,73 @@ func shouldReplaceWebsocketTranscript(rawJSON []byte, nextInput ojson.Result) bo
 	if strings.TrimSpace(previousResponseID.String()) != "" {
 		return false
 	}
+	if requestType == wsRequestTypeCreate {
+		if hasCodexWebsocketCreateFields(rawJSON) {
+			return true
+		}
+		if !previousResponseID.Exists() && inputHasCodexLocalCompactionSummary(nextInput) {
+			return true
+		}
+	}
+	if !nextInput.IsArray() {
+		return false
+	}
+	for _, raw := range nextInput.Array() {
+		item := responsesWebsocketInputItemFromResult(raw)
+		if item.isToolCall() || (item.itemType == "message" && strings.TrimSpace(raw.Get("role").String()) == "assistant") {
+			return true
+		}
+	}
+	return inputStartsWithPreviousRequestInput(nextInput, lastRequest) ||
+		responsesWebsocketHasUnansweredCalls(nextInput, lastRequest, lastResponseOutput)
+}
+
+// A parentless native Codex create carries the complete input. Responses Lite
+// can carry tools inside input, so only check fields shared by both formats.
+func hasCodexWebsocketCreateFields(rawJSON []byte) bool {
+	metadata := ojson.GetBytesNoCopy(rawJSON, "client_metadata")
+	return strings.TrimSpace(metadata.Get("x-codex-installation-id").String()) != "" &&
+		strings.TrimSpace(metadata.Get("x-codex-window-id").String()) != "" &&
+		strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, "model").String()) != "" &&
+		ojson.GetBytesNoCopy(rawJSON, "tool_choice").Exists() &&
+		ojson.GetBytesNoCopy(rawJSON, "parallel_tool_calls").Exists() &&
+		ojson.GetBytesNoCopy(rawJSON, "store").Exists() &&
+		ojson.GetBytesNoCopy(rawJSON, "stream").Exists() &&
+		ojson.GetBytesNoCopy(rawJSON, "include").Exists()
+}
+
+func inputStartsWithPreviousRequestInput(nextInput ojson.Result, lastRequest []byte) bool {
 	if !nextInput.Exists() || !nextInput.IsArray() {
 		return false
 	}
-	if requestType == wsRequestTypeCreate && !previousResponseID.Exists() && inputHasCodexLocalCompactionSummary(nextInput) {
-		return true
+	previousInput := ojson.GetBytes(lastRequest, "input")
+	if !previousInput.Exists() || !previousInput.IsArray() {
+		return false
 	}
-
-	for _, item := range nextInput.Array() {
-		switch strings.TrimSpace(item.Get("type").String()) {
-		case "function_call", "custom_tool_call":
-			return true
-		case "message":
-			if strings.TrimSpace(item.Get("role").String()) == "assistant" {
-				return true
-			}
+	previousItems := previousInput.Array()
+	nextItems := nextInput.Array()
+	if len(previousItems) == 0 || len(nextItems) < len(previousItems) {
+		return false
+	}
+	for i := range previousItems {
+		if !jsonRawValuesEqual(previousItems[i].Raw, nextItems[i].Raw) {
+			return false
 		}
 	}
+	return true
+}
 
+func jsonRawValuesEqual(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return true
+	}
+	normalizedA, okA := normalizeJSONValueRaw(a)
+	normalizedB, okB := normalizeJSONValueRaw(b)
+	if okA && okB {
+		return bytes.Equal(normalizedA, normalizedB)
+	}
 	return false
 }
 
@@ -268,39 +260,22 @@ func codexLocalCompactionMessageText(message ojson.Result) string {
 	return text.String()
 }
 
-func inputSatisfiesPendingToolCalls(input ojson.Result, pendingCallIDs []string) bool {
-	if len(pendingCallIDs) == 0 {
-		return true
+func normalizeJSONValueRaw(raw string) ([]byte, bool) {
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return nil, false
 	}
-	if !input.IsArray() {
-		return false
+	normalized, err := json.Marshal(value)
+	if err != nil {
+		return nil, false
 	}
-	outputs := make(map[string]struct{}, len(pendingCallIDs))
-	for _, item := range input.Array() {
-		switch strings.TrimSpace(item.Get("type").String()) {
-		case "function_call_output", "custom_tool_call_output":
-			callID := strings.TrimSpace(item.Get("call_id").String())
-			if callID != "" {
-				outputs[callID] = struct{}{}
-			}
-		}
-	}
-	for _, callID := range pendingCallIDs {
-		callID = strings.TrimSpace(callID)
-		if callID == "" {
-			continue
-		}
-		if _, ok := outputs[callID]; !ok {
-			return false
-		}
-	}
-	return true
+	return normalized, true
 }
 
 func normalizeResponseTranscriptReplacementDoc(doc *ojson.Doc, lastRequest []byte) {
 	_ = doc.Delete("type")
 	_ = doc.Delete("previous_response_id")
-	if !doc.Get("model").Exists() {
+	if strings.TrimSpace(doc.Get("model").String()) == "" {
 		modelName := strings.TrimSpace(ojson.GetBytesNoCopy(lastRequest, "model").String())
 		if modelName != "" {
 			_ = doc.Set("model", modelName)
@@ -315,27 +290,12 @@ func normalizeResponseTranscriptReplacementDoc(doc *ojson.Doc, lastRequest []byt
 	_ = doc.Set("stream", true)
 }
 
-func normalizeResponseTranscriptReplacement(rawJSON []byte, lastRequest []byte) []byte {
-	doc := ojson.NewDoc(rawJSON)
-	normalizeResponseTranscriptReplacementDoc(doc, lastRequest)
-	return doc.Bytes()
-}
-
+// Raw values borrow their request buffer until serialization or cache insertion.
 type responsesWebsocketInputItem struct {
-	raw      json.RawMessage
-	itemType string
-	id       string
-	callID   string
-}
-
-type responsesWebsocketMergeInputItem struct {
-	// raw may reference a caller-owned request buffer. Merge items must remain
-	// local to mergeResponsesWebsocketInput, which copies every item into the
-	// owned output buffer before returning.
 	raw      string
 	itemType string
 	id       string
-	callID   string
+	tool     websocketToolKey
 }
 
 // responsesWebsocketReplayPassthroughPath is the passthrough object that can
@@ -349,7 +309,7 @@ const responsesWebsocketReplayPassthroughPath = "internal_chat_message_metadata_
 // escaped spellings. Retained members are rebuilt from raw field slices
 // without reserializing values; invalid items return unchanged.
 func responsesWebsocketReplaySanitizedItem(raw string) string {
-	if !responsesWebsocketReplayMayContainPassthroughKey(raw) || !json.Valid([]byte(raw)) {
+	if !responsesWebsocketReplayMayContainPassthroughKey(raw) || !ojson.Valid(raw) {
 		return raw
 	}
 	item := ojson.Parse(raw)
@@ -361,24 +321,6 @@ func responsesWebsocketReplaySanitizedItem(raw string) string {
 		return raw
 	}
 	return string(cleaned)
-}
-
-// responsesWebsocketReplaySanitizedBytes is the []byte form used by upstream
-// cache recording entries. Unchanged items return the caller's slice so the
-// storage layer still performs its single detached ownership copy.
-func responsesWebsocketReplaySanitizedBytes(raw []byte) []byte {
-	if len(raw) == 0 || !json.Valid(raw) {
-		return raw
-	}
-	item := util.ParseGJSONBytesNoCopy(raw)
-	if !item.IsObject() || len(item.Raw) != len(raw) || !responsesWebsocketReplayMayContainPassthroughKey(item.Raw) {
-		return raw
-	}
-	cleaned, changed := responsesWebsocketSanitizeReplayResult(item)
-	if !changed {
-		return raw
-	}
-	return cleaned
 }
 
 // responsesWebsocketReplayMayContainPassthroughKey is a conservative,
@@ -477,30 +419,28 @@ func responsesWebsocketSanitizePassthroughObject(passthrough ojson.Result) (stri
 	return string(out), true, true
 }
 
-func mergeResponsesWebsocketInput(lastRequest []byte, lastResponseOutput []byte, appendRaw string) ([]byte, error) {
-	previousInput, errPrevious := responsesWebsocketPreviousInputNoCopy(lastRequest)
+func responsesWebsocketFollowupInput(rawJSON []byte) (ojson.Result, *interfaces.ErrorMessage) {
+	input := ojson.GetBytesNoCopy(rawJSON, "input")
+	if input.IsArray() && ojson.Valid(input.Raw) {
+		return input, nil
+	}
+	return ojson.Result{}, &interfaces.ErrorMessage{
+		StatusCode: http.StatusBadRequest,
+		Error:      fmt.Errorf("websocket request requires array field: input"),
+	}
+}
+
+func mergeResponsesWebsocketInput(lastRequest, lastResponseOutput []byte, nextInput []ojson.Result) ([]byte, error) {
+	previousInput, errPrevious := responsesWebsocketRequestInput(lastRequest)
 	if errPrevious != nil {
 		return nil, fmt.Errorf("invalid previous request input: %w", errPrevious)
 	}
-	items, errExisting := appendResponsesWebsocketMergeInputResult(nil, previousInput)
-	if errExisting != nil {
-		return nil, fmt.Errorf("invalid previous request input: %w", errExisting)
-	}
+	items := appendResponsesWebsocketInputItems(nil, previousInput.Array())
 
 	trimmedResponse := bytes.TrimSpace(lastResponseOutput)
 	if len(trimmedResponse) > 0 && trimmedResponse[0] == '[' && json.Valid(trimmedResponse) {
-		responseInput := util.ParseGJSONBytesNoCopy(trimmedResponse)
-		if inputContainsFullTranscript(responseInput) {
-			items = slices.DeleteFunc(items, func(item responsesWebsocketMergeInputItem) bool {
-				return item.itemType == "compaction_trigger"
-			})
-		}
 		itemCountBeforeResponse := len(items)
-		var errResponse error
-		items, errResponse = appendResponsesWebsocketMergeInputResult(items, responseInput)
-		if errResponse != nil {
-			return nil, fmt.Errorf("invalid previous response output: %w", errResponse)
-		}
+		items = appendResponsesWebsocketInputItems(items, util.ParseGJSONBytesNoCopy(trimmedResponse).Array())
 		// Replayed response items become upstream input. Drop output-only
 		// fields the client never sends so another credential cannot reject
 		// them; previous-request and appended client items stay untouched.
@@ -509,17 +449,16 @@ func mergeResponsesWebsocketInput(lastRequest []byte, lastResponseOutput []byte,
 		}
 	}
 
-	items, errAppend := appendResponsesWebsocketMergeInputItems(items, appendRaw)
-	if errAppend != nil {
-		return nil, fmt.Errorf("invalid request input: %w", errAppend)
+	items = appendResponsesWebsocketInputItems(items, nextInput)
+	items = dedupeResponsesWebsocketMergeToolCalls(items)
+	items, errDedupe := dedupeResponsesWebsocketInputItems(items)
+	if errDedupe != nil {
+		return nil, errDedupe
 	}
-
-	items = dedupeResponsesWebsocketMergeFunctionCalls(items)
-	items = dedupeResponsesWebsocketMergeInputItems(items)
-	return marshalResponsesWebsocketMergeInputItems(items), nil
+	return marshalResponsesWebsocketInputItems(items), nil
 }
 
-func responsesWebsocketPreviousInputNoCopy(lastRequest []byte) (ojson.Result, error) {
+func responsesWebsocketRequestInput(lastRequest []byte) (ojson.Result, error) {
 	if !json.Valid(lastRequest) {
 		return ojson.Result{}, responsesWebsocketPreviousInputDecodeError(lastRequest)
 	}
@@ -566,67 +505,62 @@ func responsesWebsocketPreviousInputDecodeError(lastRequest []byte) error {
 	return json.Unmarshal(lastRequest, &previousRequest)
 }
 
-func appendResponsesWebsocketMergeInputItems(items []responsesWebsocketMergeInputItem, rawArray string) ([]responsesWebsocketMergeInputItem, error) {
-	rawArray = strings.TrimSpace(rawArray)
-	if rawArray == "" {
-		rawArray = "[]"
-	}
-	parsed := ojson.Parse(rawArray)
-	if ojson.Valid(rawArray) {
-		return appendResponsesWebsocketMergeInputResult(items, parsed)
-	}
-
-	var rawItems []json.RawMessage
-	if errUnmarshal := json.Unmarshal([]byte(rawArray), &rawItems); errUnmarshal != nil {
-		return nil, errUnmarshal
-	}
-	return items, nil
-}
-
-func appendResponsesWebsocketMergeInputResult(items []responsesWebsocketMergeInputItem, input ojson.Result) ([]responsesWebsocketMergeInputItem, error) {
-	if input.Type == ojson.Null {
-		return items, nil
-	}
-	if !input.IsArray() {
-		var rawItems []json.RawMessage
-		if errUnmarshal := json.Unmarshal([]byte(input.Raw), &rawItems); errUnmarshal != nil {
-			return nil, errUnmarshal
-		}
-		return items, nil
-	}
-
-	rawItems := input.Array()
+func appendResponsesWebsocketInputItems(items []responsesWebsocketInputItem, rawItems []ojson.Result) []responsesWebsocketInputItem {
 	items = slices.Grow(items, len(rawItems))
-	for _, rawItem := range rawItems {
-		item := responsesWebsocketMergeInputItem{raw: rawItem.Raw}
-		if rawItem.IsObject() {
-			rawItem.ForEach(func(key, value ojson.Result) bool {
-				metadataKey := key.String()
-				switch {
-				case strings.EqualFold(metadataKey, "type"):
-					item.itemType = strings.TrimSpace(value.String())
-				case strings.EqualFold(metadataKey, "id"):
-					item.id = strings.TrimSpace(value.String())
-				case strings.EqualFold(metadataKey, "call_id"):
-					item.callID = strings.TrimSpace(value.String())
-				}
-				return true
-			})
-		}
-		items = append(items, item)
+	for _, raw := range rawItems {
+		items = append(items, responsesWebsocketInputItemFromResult(raw))
 	}
-	return items, nil
+	return items
 }
 
-func dedupeResponsesWebsocketMergeFunctionCalls(items []responsesWebsocketMergeInputItem) []responsesWebsocketMergeInputItem {
-	seenCallIDs := make(map[string]struct{}, len(items))
+func responsesWebsocketInputItemFromResult(raw ojson.Result) responsesWebsocketInputItem {
+	item := responsesWebsocketInputItem{raw: raw.Raw}
+	if raw.IsObject() {
+		var callID string
+		raw.ForEach(func(key, value ojson.Result) bool {
+			name := key.String()
+			switch {
+			case strings.EqualFold(name, "type"):
+				item.itemType = strings.TrimSpace(value.String())
+			case strings.EqualFold(name, "id"):
+				item.id = strings.TrimSpace(value.String())
+			case strings.EqualFold(name, "call_id"):
+				callID = strings.TrimSpace(value.Str)
+			}
+			return true
+		})
+		switch item.itemType {
+		case "function_call", "function_call_output":
+			item.tool = websocketToolKey{"function_call_output", callID}
+		case "custom_tool_call", "custom_tool_call_output":
+			item.tool = websocketToolKey{"custom_tool_call_output", callID}
+		case "local_shell_call":
+			if callID != "" {
+				item.tool = websocketToolKey{"function_call_output", callID}
+			}
+		case "tool_search_call", "tool_search_output":
+			// Server searches can return standalone results.
+			if callID != "" && raw.Get("execution").Str == "client" {
+				item.tool = websocketToolKey{"tool_search_output", callID}
+			}
+		}
+	}
+	return item
+}
+
+func (item responsesWebsocketInputItem) isToolCall() bool {
+	return item.tool.outputType != "" && item.itemType != item.tool.outputType
+}
+
+func dedupeResponsesWebsocketMergeToolCalls(items []responsesWebsocketInputItem) []responsesWebsocketInputItem {
+	seen := make(map[websocketToolKey]bool)
 	filtered := items[:0]
 	for _, item := range items {
-		if isResponsesToolCallType(item.itemType) && item.callID != "" {
-			if _, ok := seenCallIDs[item.callID]; ok {
+		if item.isToolCall() && item.tool.callID != "" {
+			if seen[item.tool] {
 				continue
 			}
-			seenCallIDs[item.callID] = struct{}{}
+			seen[item.tool] = true
 		}
 		filtered = append(filtered, item)
 	}
@@ -634,45 +568,59 @@ func dedupeResponsesWebsocketMergeFunctionCalls(items []responsesWebsocketMergeI
 	return filtered
 }
 
-func dedupeResponsesWebsocketMergeInputItems(items []responsesWebsocketMergeInputItem) []responsesWebsocketMergeInputItem {
-	referencedCallIDs := make(map[string]struct{}, len(items))
+func responsesWebsocketToolIDs(items []responsesWebsocketInputItem) (calls, outputs map[websocketToolKey]bool) {
+	calls = make(map[websocketToolKey]bool)
+	outputs = make(map[websocketToolKey]bool)
 	for _, item := range items {
-		if isResponsesToolCallOutputType(item.itemType) && item.callID != "" {
-			referencedCallIDs[item.callID] = struct{}{}
+		if item.tool.callID == "" {
+			continue
+		}
+		if item.itemType == item.tool.outputType {
+			outputs[item.tool] = true
+		} else {
+			calls[item.tool] = true
 		}
 	}
+	return calls, outputs
+}
 
-	keepIndexByID := make(map[string]int, len(items))
-	keepReferencedByID := make(map[string]bool, len(items))
+func dedupeResponsesWebsocketInputItems(items []responsesWebsocketInputItem) ([]responsesWebsocketInputItem, error) {
+	calls, outputs := responsesWebsocketToolIDs(items)
+	paired := func(key websocketToolKey) bool { return calls[key] && outputs[key] }
+	// Prefer the last paired item, then the last occurrence.
+	keep := make(map[string]int, len(items))
 	for index, item := range items {
 		if item.id == "" {
 			continue
 		}
-		_, referenced := referencedCallIDs[item.callID]
-		referenced = referenced && item.callID != ""
-		if _, seen := keepIndexByID[item.id]; !seen {
-			keepIndexByID[item.id] = index
-			keepReferencedByID[item.id] = referenced
+		if previous, exists := keep[item.id]; exists && paired(items[previous].tool) && !paired(item.tool) {
 			continue
 		}
-		if referenced || !keepReferencedByID[item.id] {
-			keepIndexByID[item.id] = index
-			keepReferencedByID[item.id] = referenced
-		}
+		keep[item.id] = index
 	}
 
-	filtered := items[:0]
+	filtered := make([]responsesWebsocketInputItem, 0, len(items))
 	for index, item := range items {
-		if item.id != "" && keepIndexByID[item.id] != index {
-			continue
+		if chosen, exists := keep[item.id]; exists && chosen != index {
+			other := items[chosen]
+			sameTool := item.tool == other.tool && item.itemType == other.itemType
+			if sameTool || !paired(item.tool) {
+				continue
+			}
+			// A distinct paired item keeps its call_id and drops the colliding optional id.
+			doc := ojson.NewDocString(item.raw)
+			if errDeleteID := doc.Delete("id"); errDeleteID != nil {
+				return nil, errDeleteID
+			}
+			item.raw = doc.String()
+			item.id = ""
 		}
 		filtered = append(filtered, item)
 	}
-	clear(items[len(filtered):])
-	return filtered
+	return filtered, nil
 }
 
-func marshalResponsesWebsocketMergeInputItems(items []responsesWebsocketMergeInputItem) []byte {
+func marshalResponsesWebsocketInputItems(items []responsesWebsocketInputItem) []byte {
 	outputLength := 2
 	if len(items) > 1 {
 		outputLength += len(items) - 1
@@ -695,165 +643,19 @@ func marshalResponsesWebsocketMergeInputItems(items []responsesWebsocketMergeInp
 	return out
 }
 
-func parseResponsesWebsocketInputItems(rawArray string) ([]responsesWebsocketInputItem, error) {
-	return appendResponsesWebsocketInputItems(nil, rawArray)
-}
-
-func appendResponsesWebsocketInputItems(items []responsesWebsocketInputItem, rawArray string) ([]responsesWebsocketInputItem, error) {
-	rawArray = strings.TrimSpace(rawArray)
-	if rawArray == "" {
-		rawArray = "[]"
-	}
-	var rawItems []json.RawMessage
-	if errUnmarshal := json.Unmarshal([]byte(rawArray), &rawItems); errUnmarshal != nil {
-		return nil, errUnmarshal
-	}
-	return appendResponsesWebsocketRawInputItems(items, rawItems)
-}
-
-func appendResponsesWebsocketRawInputItems(items []responsesWebsocketInputItem, rawItems []json.RawMessage) ([]responsesWebsocketInputItem, error) {
-	for _, rawItem := range rawItems {
-		item, errItem := parseResponsesWebsocketInputItem(rawItem)
-		if errItem != nil {
-			return nil, errItem
+func replaceResponsesWebsocketInput(payload []byte, items []responsesWebsocketInputItem) []byte {
+	// Emit one canonical input field so readers agree on the repaired transcript.
+	doc := ojson.NewDoc(payload)
+	util.ParseGJSONBytesNoCopy(payload).ForEach(func(key, _ ojson.Result) bool {
+		if name := key.String(); strings.EqualFold(name, "input") {
+			_ = doc.Delete(name)
 		}
-		items = append(items, item)
-	}
-	return items, nil
-}
-
-func parseResponsesWebsocketInputItem(rawItem json.RawMessage) (responsesWebsocketInputItem, error) {
-	item := responsesWebsocketInputItem{raw: rawItem}
-	trimmed := bytes.TrimSpace(rawItem)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return item, nil
-	}
-	var metadata struct {
-		Type   json.RawMessage `json:"type"`
-		ID     json.RawMessage `json:"id"`
-		CallID json.RawMessage `json:"call_id"`
-	}
-	if errUnmarshal := json.Unmarshal(trimmed, &metadata); errUnmarshal != nil {
-		return responsesWebsocketInputItem{}, errUnmarshal
-	}
-	item.itemType = responsesWebsocketMetadataString(metadata.Type)
-	item.id = responsesWebsocketMetadataString(metadata.ID)
-	item.callID = responsesWebsocketMetadataString(metadata.CallID)
-	return item, nil
-}
-
-func responsesWebsocketMetadataString(raw json.RawMessage) string {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return ""
-	}
-	if raw[0] == '"' {
-		var value string
-		if errUnmarshal := json.Unmarshal(raw, &value); errUnmarshal == nil {
-			return strings.TrimSpace(value)
-		}
-	}
-	return strings.TrimSpace(string(raw))
-}
-
-func marshalResponsesWebsocketInputItems(items []responsesWebsocketInputItem) (string, error) {
-	rawItems := make([]json.RawMessage, len(items))
-	for index := range items {
-		rawItems[index] = items[index].raw
-	}
-	out, errMarshal := json.Marshal(rawItems)
-	if errMarshal != nil {
-		return "", errMarshal
-	}
-	return string(out), nil
-}
-
-func dedupeResponsesWebsocketFunctionCalls(items []responsesWebsocketInputItem) []responsesWebsocketInputItem {
-	seenCallIDs := make(map[string]struct{}, len(items))
-	filtered := items[:0]
-	for _, item := range items {
-		if isResponsesToolCallType(item.itemType) && item.callID != "" {
-			if _, ok := seenCallIDs[item.callID]; ok {
-				continue
-			}
-			seenCallIDs[item.callID] = struct{}{}
-		}
-		filtered = append(filtered, item)
-	}
-	clear(items[len(filtered):])
-	return filtered
-}
-
-func dedupeResponsesWebsocketInputItems(items []responsesWebsocketInputItem) []responsesWebsocketInputItem {
-	// Collect the call_ids that are still referenced by tool-call output
-	// items. When several input items share the same id, the one we keep must
-	// preserve any call_id that has a matching output; otherwise the upstream
-	// rejects the request with "No tool call found for function call output".
-	referencedCallIDs := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		switch item.itemType {
-		case "function_call_output", "custom_tool_call_output":
-			if item.callID != "" {
-				referencedCallIDs[item.callID] = struct{}{}
-			}
-		}
-	}
-
-	// For each id, choose the index to keep. The default is the last
-	// occurrence (matching the original dedupe behavior), but we never replace
-	// an item whose call_id still has a matching output with one that does not.
-	keepIndexByID := make(map[string]int, len(items))
-	keepReferencedByID := make(map[string]bool, len(items))
-	for index, item := range items {
-		if item.id == "" {
-			continue
-		}
-		_, referenced := referencedCallIDs[item.callID]
-		referenced = referenced && item.callID != ""
-		if _, seen := keepIndexByID[item.id]; !seen {
-			keepIndexByID[item.id] = index
-			keepReferencedByID[item.id] = referenced
-			continue
-		}
-		if referenced || !keepReferencedByID[item.id] {
-			keepIndexByID[item.id] = index
-			keepReferencedByID[item.id] = referenced
-		}
-	}
-
-	filtered := items[:0]
-	for index, item := range items {
-		if item.id != "" && keepIndexByID[item.id] != index {
-			continue
-		}
-		filtered = append(filtered, item)
-	}
-	clear(items[len(filtered):])
-	return filtered
-}
-
-func dedupeResponsesWebsocketInputItemsByID(payload []byte) []byte {
-	input := ojson.GetBytesNoCopy(payload, "input")
-	if !input.Exists() || !input.IsArray() {
+		return true
+	})
+	if errSet := doc.SetRawBytes("input", marshalResponsesWebsocketInputItems(items)); errSet != nil {
 		return payload
 	}
-	dedupedInput, errDedupe := dedupeInputItemsByID(input.Raw)
-	if errDedupe != nil || dedupedInput == input.Raw {
-		return payload
-	}
-	updated, errSet := ojson.SetRawBytes(payload, "input", []byte(dedupedInput))
-	if errSet != nil {
-		return payload
-	}
-	return updated
-}
-
-func dedupeInputItemsByID(rawArray string) (string, error) {
-	items, errParse := parseResponsesWebsocketInputItems(rawArray)
-	if errParse != nil {
-		return "", errParse
-	}
-	return marshalResponsesWebsocketInputItems(dedupeResponsesWebsocketInputItems(items))
+	return doc.Bytes()
 }
 
 func normalizeResponsesWebsocketPassthroughRequest(rawJSON []byte, modelName string) ([]byte, *interfaces.ErrorMessage) {
@@ -889,4 +691,31 @@ func normalizeResponsesWebsocketPassthroughRequest(rawJSON []byte, modelName str
 	}
 	_ = doc.Set("stream", true)
 	return doc.Bytes(), nil
+}
+
+func responsesWebsocketHasUnansweredCalls(input ojson.Result, lastRequest, lastResponseOutput []byte) bool {
+	pending := make(map[websocketToolKey]bool)
+	for _, raw := range util.ParseGJSONBytesNoCopy(lastResponseOutput).Array() {
+		item := responsesWebsocketInputItemFromResult(raw)
+		if item.isToolCall() && item.tool.callID != "" {
+			pending[item.tool] = true
+		}
+	}
+	if len(pending) == 0 {
+		return false
+	}
+	matchOutputs := func(items ojson.Result) {
+		items.ForEach(func(_, raw ojson.Result) bool {
+			item := responsesWebsocketInputItemFromResult(raw)
+			if item.itemType == item.tool.outputType {
+				delete(pending, item.tool)
+			}
+			return len(pending) > 0
+		})
+	}
+	matchOutputs(input)
+	if len(pending) > 0 {
+		matchOutputs(ojson.GetBytesNoCopy(lastRequest, "input"))
+	}
+	return len(pending) > 0
 }

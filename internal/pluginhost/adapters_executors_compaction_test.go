@@ -5,16 +5,22 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -913,5 +919,85 @@ func TestExecutorAdapterHostCompactionRejectsNonResponsesOutputFormat(t *testing
 
 	if calls.Load() != 0 {
 		t.Fatalf("plugin calls = %d, want 0", calls.Load())
+	}
+}
+
+func TestExecutorAdapterWebsocketCompactionCommitsReplacementTranscript(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	requests := make(chan []byte, 1)
+	adapter := newCurrentExecutorAdapterForTest(New(), "ws-compaction-plugin", &fakeExecutor{
+		identifier: "plugin-chat",
+		execute: func(_ context.Context, _ pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+			return pluginapi.ExecutorResponse{Payload: []byte(`{"id":"summary","object":"chat.completion","model":"chat-model","choices":[{"index":0,"message":{"role":"assistant","content":"SUMMARY_ONLY"},"finish_reason":"stop"}]}`)}, nil
+		},
+		executeStream: func(_ context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+			requests <- bytes.Clone(req.Payload)
+			chunks := make(chan pluginapi.ExecutorStreamChunk, 1)
+			chunks <- pluginapi.ExecutorStreamChunk{Payload: []byte(`data: {"id":"continued","object":"chat.completion.chunk","model":"chat-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)}
+			close(chunks)
+			return pluginapi.ExecutorStreamResponse{Chunks: chunks}, nil
+		},
+	}, []sdktranslator.Format{sdktranslator.FormatOpenAI}, []sdktranslator.Format{sdktranslator.FormatOpenAI})
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(adapter)
+	authID := t.Name()
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{ID: authID, Provider: adapter.Identifier(), Status: coreauth.StatusActive}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authID, adapter.Identifier(), []*registry.ModelInfo{{ID: "chat-model"}})
+	defer registry.GetGlobalRegistry().UnregisterClient(authID)
+	handler := openai.NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(nil, manager))
+	router := gin.New()
+	router.GET("/v1/responses", handler.ResponsesWebsocket)
+	server := httptest.NewServer(router)
+	defer server.Close()
+	conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+	if errDial != nil {
+		t.Fatal(errDial)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	sendAndReadCompleted := func(payload []byte) []byte {
+		t.Helper()
+		if errWrite := conn.WriteMessage(websocket.TextMessage, payload); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		for {
+			_, event, errRead := conn.ReadMessage()
+			if errRead != nil {
+				t.Fatal(errRead)
+			}
+			switch ojson.GetBytes(event, "type").String() {
+			case "error", "response.failed":
+				t.Fatalf("request failed: %s", event)
+			case "response.completed":
+				return event
+			}
+		}
+	}
+	compact := sendAndReadCompleted([]byte(`{"type":"response.create","model":"chat-model","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"ORIGINAL_HISTORY"}]},{"type":"compaction_trigger"}]}`))
+	responseID := ojson.GetBytes(compact, "response.id").String()
+	if responseID == "" || ojson.GetBytes(compact, "response.output.0.type").String() != "compaction" {
+		t.Fatalf("compaction response = %s", compact)
+	}
+	next := ojson.NewDocString(`{"type":"response.create","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"CONTINUE"}]}]}`)
+	if errSet := next.Set("previous_response_id", responseID); errSet != nil {
+		t.Fatal(errSet)
+	}
+	sendAndReadCompleted(next.Bytes())
+	select {
+	case payload := <-requests:
+		for _, text := range []string{"SUMMARY_ONLY", "CONTINUE"} {
+			if !bytes.Contains(payload, []byte(text)) {
+				t.Fatalf("continuation missing %s: %s", text, payload)
+			}
+		}
+		for _, text := range []string{"ORIGINAL_HISTORY", "compaction_trigger"} {
+			if bytes.Contains(payload, []byte(text)) {
+				t.Fatalf("continuation retained %s: %s", text, payload)
+			}
+		}
+	default:
+		t.Fatal("continuation never reached the plugin")
 	}
 }

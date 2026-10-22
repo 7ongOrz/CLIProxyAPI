@@ -672,8 +672,9 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 			releaseState()
 		}
 	}()
+	requiresConnection := cliproxyexecutor.RequiredUpstreamWebsocket(ctx)
 	if xaiInputHasItemType(req.Payload, "compaction_trigger") {
-		if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
+		if requiresConnection {
 			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
 		}
 		if executionSessionID != "" {
@@ -718,21 +719,16 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 	}
 
 	var sess *codexWebsocketSession
-	isEphemeralSession := false
-	if executionSessionID != "" {
+	persistentSession := executionSessionID != ""
+	if persistentSession {
 		sess, state = e.acquireSessionAndIDState(executionSessionID)
-		if sess != nil {
-			sess.reqMu.Lock()
-		}
+		sess.reqMu.Lock()
 	} else {
-		isEphemeralSession = true
 		sess = newEphemeralCodexWebsocketSession()
 	}
-	streamSessionLocked := sess != nil && !isEphemeralSession
 	unlockStreamSession := func() {
-		if sess != nil && streamSessionLocked {
+		if persistentSession {
 			sess.reqMu.Unlock()
-			streamSessionLocked = false
 		}
 	}
 	idMapper := newXAIWebsocketRequestIDMapperForState(state, req.Payload)
@@ -772,159 +768,105 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 	logXAIWebsocketRequest(executionSessionID, authID, wsURL, wsReqBody)
 
 	var conn *websocket.Conn
-	var closer *websocketConnectionCloser
-	var respHS *http.Response
-	var errDial error
-	if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
-		conn, closer = existingWebsocketSessionConn(sess, authID, wsURL, executionProxyURL(ctx, sessCfg, auth))
-		if conn == nil {
-			unlockStreamSession()
-			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
-		}
-	} else {
-		conn, closer, respHS, errDial = e.ensureUpstreamConn(ctx, auth, sess, authID, wsURL, wsHeaders)
-	}
-	var upstreamHeaders http.Header
-	if respHS != nil {
-		upstreamHeaders = respHS.Header.Clone()
-	}
-	if errDial != nil {
-		bodyErr := recordWebsocketDialFailure(ctx, e.cfg, wsReqLog, respHS, errDial)
-		if respHS != nil && respHS.StatusCode > 0 {
-			unlockStreamSession()
-			return nil, xaiStatusErr(respHS.StatusCode, bodyErr)
-		}
-		unlockStreamSession()
-		return nil, errDial
-	}
-	if errBind := sess.bindExecutionLifecycle(opts, conn, closer, req.Model); errBind != nil {
-		unlockStreamSession()
-		closeWebsocketAfterBindFailure(sess, conn, closer)
-		return nil, errBind
-	}
-	recordAPIWebsocketHandshake(ctx, e.cfg, respHS)
-	reporter.StartResponseTTFT()
-
-	if sess == nil {
-		logXAIWebsocketConnected(executionSessionID, authID, wsURL)
-	}
-
 	var readCh chan codexWebsocketRead
-	if sess != nil {
-		readCh = sess.activate(conn)
-	}
-
-	cliproxyexecutor.MarkUpstreamAttempt(ctx)
-	if errSend := writeWebsocketPayloadMessage("xai", sess, conn, wsReqBody); errSend != nil {
-		errSend = mapXAIWebsocketWriteError(sess, conn, errSend)
-		helps.RecordAPIWebsocketError(ctx, e.cfg, "send", errSend)
-		if sess != nil && !isEphemeralSession {
-			if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
-				e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "send_error", errSend)
-				sess.clearActive(conn, readCh)
-				sess.reqMu.Unlock()
-				if !shouldRetryXAIWebsocketSend(errSend) {
-					return nil, errSend
-				}
+	var upstreamHeaders http.Header
+	// A fresh socket can retry the same finalized frame once for a standalone turn.
+	for attempt := range 2 {
+		var closer *websocketConnectionCloser
+		var respHS *http.Response
+		if requiresConnection {
+			conn, closer = existingWebsocketSessionConn(sess, authID, wsURL, executionProxyURL(ctx, sessCfg, auth))
+			if conn == nil {
+				unlockStreamSession()
 				return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
 			}
-			e.invalidateUpstreamConn(sess, conn, "send_error", errSend)
-			if !shouldRetryXAIWebsocketSend(errSend) {
-				sess.clearActive(conn, readCh)
-				sess.reqMu.Unlock()
-				return nil, errSend
-			}
-			connRetry, closerRetry, respHSRetry, errDialRetry := e.ensureUpstreamConn(ctx, auth, sess, authID, wsURL, wsHeaders)
-			if errDialRetry != nil || connRetry == nil {
-				bodyErrRetry := recordWebsocketDialRetryFailure(ctx, e.cfg, wsReqLog, respHSRetry, errDialRetry)
-				sess.clearActive(conn, readCh)
-				sess.reqMu.Unlock()
-				if respHSRetry != nil && respHSRetry.StatusCode > 0 {
-					return nil, xaiStatusErr(respHSRetry.StatusCode, bodyErrRetry)
-				}
-				return nil, errDialRetry
-			}
-			previousConn, previousReadCh := conn, readCh
-			conn = connRetry
-			closer = closerRetry
-			if errBind := sess.bindExecutionLifecycle(opts, conn, closer, req.Model); errBind != nil {
-				clearRetryActiveState(sess, previousConn, previousReadCh)
-				sess.reqMu.Unlock()
-				closeWebsocketAfterBindFailure(sess, conn, closer)
-				return nil, errBind
-			}
-			readCh = sess.activate(conn)
-			// Transport retries reuse the exact final frame.
-			wsReqBodyRetry := wsReqBody
-			helps.RecordAPIWebsocketRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-				URL:       wsURL,
-				Method:    "WEBSOCKET",
-				Headers:   wsHeaders.Clone(),
-				Body:      wsReqBodyRetry,
-				Provider:  e.Identifier(),
-				AuthID:    authID,
-				AuthLabel: authLabel,
-				AuthType:  authType,
-				AuthValue: authValue,
-			})
-			logXAIWebsocketRequest(executionSessionID, authID, wsURL, wsReqBodyRetry)
-			recordAPIWebsocketHandshake(ctx, e.cfg, respHSRetry)
-			reporter.StartResponseTTFT()
-			cliproxyexecutor.MarkUpstreamAttempt(ctx)
-			if errSendRetry := writeWebsocketPayloadMessage("xai", sess, conn, wsReqBodyRetry); errSendRetry != nil {
-				errSendRetry = mapXAIWebsocketWriteError(sess, connRetry, errSendRetry)
-				helps.RecordAPIWebsocketError(ctx, e.cfg, "send_retry", errSendRetry)
-				e.invalidateUpstreamConn(sess, connRetry, "send_error", errSendRetry)
-				sess.clearActive(conn, readCh)
-				sess.reqMu.Unlock()
-				return nil, errSendRetry
-			}
-			wsReqBody = wsReqBodyRetry
 		} else {
-			if sess != nil {
-				e.invalidateUpstreamConn(sess, conn, "send_error", errSend)
-				sess.clearActive(conn, readCh)
-				if isEphemeralSession {
-					closeXAIWebsocketSession(sess, "send_error")
+			var errDial error
+			conn, closer, respHS, errDial = e.ensureUpstreamConn(ctx, auth, sess, authID, wsURL, wsHeaders)
+			if errDial != nil {
+				recordFailure := recordWebsocketDialFailure
+				if attempt == 1 {
+					recordFailure = recordWebsocketDialRetryFailure
 				}
-			} else {
-				logXAIWebsocketDisconnected(executionSessionID, authID, wsURL, "send_error", errSend)
-				if errClose := closer.Close(); errClose != nil {
-					log.Errorf("xai websockets executor: close websocket error: %v", errClose)
+				body := recordFailure(ctx, e.cfg, wsReqLog, respHS, errDial)
+				unlockStreamSession()
+				if respHS != nil && respHS.StatusCode > 0 {
+					return nil, xaiStatusErr(respHS.StatusCode, body)
 				}
+				return nil, errDial
 			}
-			return nil, errSend
 		}
+		if errBind := sess.bindExecutionLifecycle(opts.ExecutionLifecycle, conn, closer); errBind != nil {
+			unlockStreamSession()
+			return nil, errBind
+		}
+
+		phase := "send"
+		if attempt == 1 {
+			phase = "send_retry"
+			helps.RecordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
+			logXAIWebsocketRequest(executionSessionID, authID, wsURL, wsReqBody)
+		}
+		recordAPIWebsocketHandshake(ctx, e.cfg, respHS)
+		reporter.StartResponseTTFT()
+		readCh = sess.activate(conn)
+		cliproxyexecutor.MarkUpstreamAttempt(ctx)
+		errSend := writeXAIWebsocketMessage(sess, conn, wsReqBody)
+		if errSend == nil {
+			if respHS != nil {
+				upstreamHeaders = respHS.Header.Clone()
+			}
+			break
+		}
+
+		errSend = mapXAIWebsocketWriteError(sess, conn, errSend)
+		helps.RecordAPIWebsocketError(ctx, e.cfg, phase, errSend)
+		retryable := persistentSession && attempt == 0 && shouldRetryXAIWebsocketSend(errSend)
+		mode := wsDropNotifyDownstream
+		switch {
+		case requiresConnection:
+			mode = wsDropQuiet
+		case retryable:
+			mode = wsDropForRecovery
+		}
+		sess.dropUpstreamConn(e.Identifier(), conn, "send_error", errSend, mode)
+		sess.clearActive(conn, readCh)
+		if retryable {
+			if requiresConnection {
+				unlockStreamSession()
+				return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
+			}
+			continue
+		}
+		if !persistentSession {
+			sess.close("xai", "send_error")
+		}
+		unlockStreamSession()
+		return nil, errSend
 	}
 
 	out := make(chan cliproxyexecutor.StreamChunk)
 	stateTransferred = true
 	go func() {
 		terminateReason := "completed"
-		var terminateErr error
+		terminalReceived := false
 
 		defer close(out)
 		defer releaseState()
 		defer func() {
-			if sess != nil {
-				sess.clearActive(conn, readCh)
-				unlockStreamSession()
-				if isEphemeralSession {
-					closeXAIWebsocketSession(sess, terminateReason)
+			sess.clearActive(conn, readCh)
+			if persistentSession {
+				// A canceled turn can still produce frames on the upstream socket.
+				if err := ctx.Err(); err != nil && !terminalReceived {
+					sess.dropUpstreamConn(e.Identifier(), conn, "context_done", err, wsDropQuiet)
 				}
-				return
-			}
-			logXAIWebsocketDisconnected(executionSessionID, authID, wsURL, terminateReason, terminateErr)
-			if errClose := closer.Close(); errClose != nil {
-				log.Errorf("xai websockets executor: close websocket error: %v", errClose)
+				sess.reqMu.Unlock()
+			} else {
+				sess.close("xai", terminateReason)
 			}
 		}()
 
 		send := func(chunk cliproxyexecutor.StreamChunk) bool {
-			if ctx == nil {
-				out <- chunk
-				return true
-			}
 			select {
 			case out <- chunk:
 				return true
@@ -937,13 +879,21 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		defer streamUsage.Publish(ctx, reporter)
 
 		// Validation ends the upstream attempt before downstream delivery or session reuse.
+		patchErr := statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 		invalidatePatchAttempt := func() {
 			terminateReason = "invalid_tool_arguments"
-			terminateErr = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
-			if sess != nil {
-				e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, terminateReason, terminateErr)
+			sess.dropUpstreamConn(e.Identifier(), conn, terminateReason, patchErr, wsDropQuiet)
+			reporter.PublishFailure(ctx, patchErr)
+		}
+		sendPatchFailure := func(events [][]byte) {
+			invalidatePatchAttempt()
+			for _, event := range events {
+				if !cliproxyexecutor.DownstreamWebsocket(ctx) {
+					event = encodeCodexWebsocketAsSSE(event)
+				}
+				_ = send(cliproxyexecutor.StreamChunk{Payload: event})
 			}
-			reporter.PublishFailure(ctx, terminateErr)
+			_ = send(cliproxyexecutor.StreamChunk{Err: patchErr})
 		}
 
 		claudeInputTokens := helps.NewClaudeInputTokenState(prepared.from, prepared.to, prepared.responseFormat, prepared.originalPayload)
@@ -954,61 +904,30 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		namespaceRestorer := newXAINamespaceRestorer(prepared.namespaceTools)
 		recordedTranscript := false
 		for {
-			if ctx != nil && ctx.Err() != nil {
+			if ctx.Err() != nil {
 				terminateReason = "context_done"
-				terminateErr = ctx.Err()
 				_ = send(cliproxyexecutor.StreamChunk{Err: ctx.Err()})
 				return
 			}
-			msgType, payload, errRead := readXAIWebsocketMessage(ctx, sess, conn, readCh)
+			payload, errRead := sess.readPayload(ctx, conn, readCh)
 			if errRead != nil {
-				if sess != nil && ctx != nil && ctx.Err() != nil {
+				if ctx.Err() != nil {
 					terminateReason = "context_done"
-					terminateErr = ctx.Err()
 					_ = send(cliproxyexecutor.StreamChunk{Err: ctx.Err()})
 					return
 				}
-				if ctx == nil || ctx.Err() == nil {
-					if errFinish := prepared.applyPatch.Finish(); errFinish != nil {
-						events, errBridge := prepared.applyPatch.Bridge.Fail(errFinish)
-						errBridge = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
-						invalidatePatchAttempt()
-						for _, event := range events {
-							if cliproxyexecutor.DownstreamWebsocket(ctx) {
-								_ = send(cliproxyexecutor.StreamChunk{Payload: event})
-							} else {
-								_ = send(cliproxyexecutor.StreamChunk{Payload: encodeCodexWebsocketAsSSE(event)})
-							}
-						}
-						_ = send(cliproxyexecutor.StreamChunk{Err: errBridge})
-						return
-					}
+				if errFinish := prepared.applyPatch.Finish(); errFinish != nil {
+					events, _ := prepared.applyPatch.Bridge.Fail(errFinish)
+					sendPatchFailure(events)
+					return
 				}
 				mappedErr := mapXAIWebsocketReadError(errRead)
 				terminateReason = "read_error"
-				terminateErr = mappedErr
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "read", mappedErr)
 				reporter.PublishFailure(ctx, mappedErr)
 				_ = send(cliproxyexecutor.StreamChunk{Err: mappedErr})
 				return
 			}
-			if msgType != websocket.TextMessage {
-				if msgType == websocket.BinaryMessage {
-					errBinary := fmt.Errorf("xai websockets executor: unexpected binary message")
-					terminateReason = "unexpected_binary"
-					terminateErr = errBinary
-					helps.RecordAPIWebsocketError(ctx, e.cfg, "unexpected_binary", errBinary)
-					reporter.PublishFailure(ctx, errBinary)
-					if sess != nil {
-						e.invalidateUpstreamConn(sess, conn, "unexpected_binary", errBinary)
-					}
-					_ = send(cliproxyexecutor.StreamChunk{Err: errBinary})
-					return
-				}
-				continue
-			}
-
-			payload = bytes.TrimSpace(payload)
 			if len(payload) == 0 {
 				continue
 			}
@@ -1018,12 +937,9 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 
 			if wsErr, ok := parseXAIWebsocketError(payload); ok {
 				terminateReason = "upstream_error"
-				terminateErr = wsErr
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", wsErr)
 				reporter.PublishFailure(ctx, wsErr)
-				if sess != nil {
-					e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "upstream_error", wsErr)
-				}
+				sess.dropUpstreamConn(e.Identifier(), conn, "upstream_error", wsErr, wsDropQuiet)
 				_ = send(cliproxyexecutor.StreamChunk{Err: wsErr})
 				return
 			}
@@ -1043,25 +959,15 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				}
 				events, errBridge := prepared.applyPatch.Transform(payload)
 				if errBridge != nil {
-					errBridge = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
-					invalidatePatchAttempt()
-					for _, event := range events {
-						if cliproxyexecutor.DownstreamWebsocket(ctx) {
-							_ = send(cliproxyexecutor.StreamChunk{Payload: event})
-						} else {
-							_ = send(cliproxyexecutor.StreamChunk{Payload: encodeCodexWebsocketAsSSE(event)})
-						}
-					}
-					reporter.PublishFailure(ctx, errBridge)
-					_ = send(cliproxyexecutor.StreamChunk{Err: errBridge})
+					sendPatchFailure(events)
 					return
 				}
 				for _, payload := range events {
 					eventType := ojson.GetBytesNoCopy(payload, "type").String()
-					patchTerminal := prepared.applyPatch.Active() && (eventType == "response.incomplete" || eventType == "response.failed")
-					isTerminalEvent := eventType == "response.completed" || eventType == "response.done" || eventType == "error" || patchTerminal
+					terminalReceived = isTerminalEvent(eventType)
 					reporter.ObserveResponseModel(payload)
 					warmupCompletedPayload := []byte(nil)
+					var responseErr error
 					switch eventType {
 					case "response.created":
 						if warmupRequest {
@@ -1074,14 +980,23 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 						}
 					case "response.output_item.done":
 						xaiCollectOutputItemDone(payload, outputItemsByIndex, &outputItemsFallback)
-					case "response.completed":
+					case "response.failed":
+						streamErr, _ := parseXAIResponseTerminalError(payload)
+						responseErr = streamErr
+						terminateReason = "response_failed"
+						helps.RecordAPIWebsocketError(ctx, e.cfg, "response_failed", streamErr)
+						reporter.PublishFailure(ctx, streamErr)
+						sess.dropUpstreamConn(e.Identifier(), conn, "response_failed", streamErr, wsDropQuiet)
+					case "response.completed", "response.incomplete":
 						logXAIWebsocketTerminalResponse(executionSessionID, authID, wsURL, eventType, payload)
 						payload = xaiPatchCompletedOutput(payload, outputItemsByIndex, outputItemsFallback)
 						payload = xaiNormalizeReasoningSummaryData(payload)
-						cacheXAIReasoningReplayFromCompleted(ctx, prepared.replayScope, payload)
-						if !warmupRequest && idMapper != nil && idMapper.state != nil && !recordedTranscript {
-							idMapper.state.recordTranscriptTurn(transcriptInput, payload, transcriptReset)
-							recordedTranscript = true
+						if eventType == "response.completed" {
+							cacheXAIReasoningReplayFromCompleted(ctx, prepared.replayScope, payload)
+							if !warmupRequest && idMapper != nil && idMapper.state != nil && !recordedTranscript {
+								idMapper.state.recordTranscriptTurn(transcriptInput, payload, transcriptReset)
+								recordedTranscript = true
+							}
 						}
 					case "response.done":
 						logXAIWebsocketTerminalResponse(executionSessionID, authID, wsURL, eventType, payload)
@@ -1100,20 +1015,19 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 								downstreamWarmupCompletedPayload = idMapper.downstreamResponsePayload(downstreamWarmupCompletedPayload)
 							}
 						}
-						if !send(cliproxyexecutor.StreamChunk{Payload: downstreamPayload}) {
+						downstreamChunk := cliproxyexecutor.StreamChunk{Payload: downstreamPayload, ResultErr: responseErr}
+						if !send(downstreamChunk) {
 							terminateReason = "context_done"
-							terminateErr = ctx.Err()
 							return
 						}
 						if len(downstreamWarmupCompletedPayload) > 0 {
 							if !send(cliproxyexecutor.StreamChunk{Payload: downstreamWarmupCompletedPayload}) {
 								terminateReason = "context_done"
-								terminateErr = ctx.Err()
 								return
 							}
 							return
 						}
-						if isTerminalEvent {
+						if terminalReceived {
 							return
 						}
 						continue
@@ -1122,38 +1036,46 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 					payload = normalizeCodexWebsocketCompletion(payload)
 					line := encodeCodexWebsocketAsSSE(payload)
 					chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, prepared.to, prepared.responseFormat, req.Model, prepared.originalPayload, wsReqBody, line, &param, claudeInputTokens)
-					if helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
+					if helps.RecordApplyPatchStreamFailure(ctx, param, reporter, patchErr) {
 						invalidatePatchAttempt()
+					}
+					if responseErr != nil {
+						var chunk cliproxyexecutor.StreamChunk
+						if len(chunks) == 0 {
+							chunk.Err = responseErr
+						} else {
+							chunk.Payload = bytes.Join(chunks, nil)
+							chunk.ResultErr = responseErr
+						}
+						_ = send(chunk)
+						return
 					}
 					for i := range chunks {
 						if !send(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
 							terminateReason = "context_done"
-							terminateErr = ctx.Err()
 							return
 						}
 					}
-					if helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
+					if helps.StopApplyPatchStream(ctx, param, reporter, out, patchErr) {
 						terminateReason = "invalid_tool_arguments"
-						terminateErr = statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 						return
 					}
 					if len(warmupCompletedPayload) > 0 {
 						line = encodeCodexWebsocketAsSSE(warmupCompletedPayload)
 						chunks = helps.TranslateStreamWithClaudeInputTokens(ctx, prepared.to, prepared.responseFormat, req.Model, prepared.originalPayload, wsReqBody, line, &param, claudeInputTokens)
-						if helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
+						if helps.RecordApplyPatchStreamFailure(ctx, param, reporter, patchErr) {
 							invalidatePatchAttempt()
 						}
 						for i := range chunks {
 							if !send(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
 								terminateReason = "context_done"
-								terminateErr = ctx.Err()
 								return
 							}
 						}
-						helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
+						helps.StopApplyPatchStream(ctx, param, reporter, out, patchErr)
 						return
 					}
-					if eventType == "response.completed" || eventType == "response.done" || patchTerminal {
+					if terminalReceived {
 						return
 					}
 				}
@@ -1472,15 +1394,27 @@ func (e *XAIWebsocketsExecutor) UpstreamDisconnectChan(sessionID string) <-chan 
 	return sess.upstreamDisconnectCh
 }
 
+func (e *XAIWebsocketsExecutor) UpstreamDisconnectGeneration(sessionID string) uint64 {
+	sess := e.getOrCreateSession(sessionID)
+	if sess == nil {
+		return 0
+	}
+	sess.connMu.Lock()
+	defer sess.connMu.Unlock()
+	return sess.upstreamDisconnectGeneration
+}
+
 func (e *XAIWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cliproxyauth.Auth, sess *codexWebsocketSession, authID string, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
 	if sess == nil {
 		return e.dialXAIWebsocket(ctx, auth, wsURL, headers)
 	}
+	if errSession := sess.sessionError(); errSession != nil {
+		return nil, nil, nil, errSession
+	}
 
 	proxyURL := executionProxyURL(ctx, sess.effectiveConfig(authID, e.cfg), auth)
 	if staleConn, staleCloser, staleAuthID, staleWSURL, staleLifecycle := detachMismatchedWebsocketSessionConn(sess, authID, wsURL, proxyURL); staleConn != nil {
-		staleLastEvent := sess.getLastEventType(staleConn)
-		logXAIWebsocketDisconnectedWithLastEvent(sess, sess.sessionID, staleAuthID, staleWSURL, "target_changed", staleLastEvent, nil)
+		sess.logDisconnected(e.Identifier(), staleConn, staleAuthID, staleWSURL, "target_changed", nil)
 		if staleCloser != nil {
 			if errClose := staleCloser.Close(); errClose != nil {
 				log.Errorf("xai websockets executor: close stale websocket error: %v", errClose)
@@ -1494,16 +1428,8 @@ func (e *XAIWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cl
 	sess.connMu.Lock()
 	conn := sess.conn
 	closer := sess.connCloser
-	readerConn := sess.readerConn
 	sess.connMu.Unlock()
 	if conn != nil {
-		if readerConn != conn {
-			sess.connMu.Lock()
-			sess.readerConn = conn
-			sess.connMu.Unlock()
-			configureXAIWebsocketConn(sess, conn)
-			go e.readUpstreamLoop(sess, conn)
-		}
 		logXAIWebsocketConnectedWithReused(sess, sess.sessionID, authID, wsURL, true)
 		return conn, closer, nil, nil
 	}
@@ -1515,6 +1441,14 @@ func (e *XAIWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cl
 	}
 
 	sess.connMu.Lock()
+	if errSession := sess.sessionError(); errSession != nil {
+		sess.connMu.Unlock()
+		if errClose := closer.Close(); errClose != nil {
+			log.Errorf("xai websockets executor: close websocket error: %v", errClose)
+		}
+		closeHTTPResponseBody(resp, "xai websockets executor: closed session handshake")
+		return nil, nil, nil, errSession
+	}
 	if sess.conn != nil {
 		previous := sess.conn
 		previousCloser := sess.connCloser
@@ -1528,11 +1462,9 @@ func (e *XAIWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cl
 	sess.conn = conn
 	sess.connCloser = closer
 	sess.connCfg = e.cfg
-	sess.hasConnCfg = true
 	sess.wsURL = wsURL
 	sess.authID = authID
 	sess.proxyURL = dialProxyURL
-	sess.readerConn = conn
 	sess.connMu.Unlock()
 
 	configureXAIWebsocketConn(sess, conn)
@@ -1545,7 +1477,7 @@ func configureXAIWebsocketConn(sess *codexWebsocketSession, conn *websocket.Conn
 	if sess == nil || conn == nil {
 		return
 	}
-	sess.resetTerminalError(conn)
+	sess.bindResponseState(conn)
 	sess.resetUpstreamDisconnectError(conn)
 	conn.SetPingHandler(func(appData string) error {
 		sessionID := ""
@@ -1577,6 +1509,10 @@ func mapXAIWebsocketReadError(err error) error {
 	return mapCodexWebsocketReadError(err)
 }
 
+func writeXAIWebsocketMessage(sess *codexWebsocketSession, conn *websocket.Conn, payload []byte) error {
+	return writeWebsocketPayloadMessage("xai", sess, conn, payload, false)
+}
+
 func mapXAIWebsocketWriteError(sess *codexWebsocketSession, conn *websocket.Conn, err error) error {
 	return mapCodexWebsocketWriteError(sess, conn, err)
 }
@@ -1585,87 +1521,22 @@ func shouldRetryXAIWebsocketSend(err error) bool {
 	return shouldRetryCodexWebsocketSend(err)
 }
 
-func readXAIWebsocketMessage(ctx context.Context, sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead) (int, []byte, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if sess == nil {
-		if conn == nil {
-			return 0, nil, fmt.Errorf("xai websockets executor: websocket conn is nil")
-		}
-		msgType, payload, errRead := conn.ReadMessage()
-		return msgType, payload, errRead
-	}
-	if conn == nil {
-		return 0, nil, fmt.Errorf("xai websockets executor: websocket conn is nil")
-	}
-	if readCh == nil {
-		return 0, nil, fmt.Errorf("xai websockets executor: session read channel is nil")
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return 0, nil, ctx.Err()
-		case ev, ok := <-readCh:
-			if !ok {
-				return 0, nil, fmt.Errorf("xai websockets executor: session read channel closed")
-			}
-			if ev.conn != conn {
-				continue
-			}
-			if ev.err != nil {
-				return 0, nil, ev.err
-			}
-			return ev.msgType, ev.payload, nil
-		}
-	}
-}
-
 func (e *XAIWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, conn *websocket.Conn) {
 	if e == nil || sess == nil || conn == nil {
 		return
 	}
 	for {
 		msgType, payload, errRead := conn.ReadMessage()
+		reason := "upstream_disconnected"
+		if errRead == nil && msgType == websocket.BinaryMessage {
+			reason = "unexpected_binary"
+			errRead = fmt.Errorf("xai websockets executor: unexpected binary message")
+		}
 		if errRead != nil {
-			sess.markTerminalError(conn, errRead)
-			invalidate := func() {
-				e.invalidateUpstreamConn(sess, conn, "upstream_disconnected", errRead)
-			}
-			invalidated := false
-			ch, done := sess.activeForConn(conn)
-			if ch != nil {
-				invalidated = sendTerminalWebsocketRead(ch, done, codexWebsocketRead{conn: conn, err: errRead}, invalidate)
-				if sess.clearActive(conn, ch) {
-					close(ch)
-				}
-			}
-			if !invalidated {
-				invalidate()
-			}
+			sess.dropUpstreamConn(e.Identifier(), conn, reason, errRead, wsDropReadError)
 			return
 		}
-
 		if msgType != websocket.TextMessage {
-			if msgType == websocket.BinaryMessage {
-				errBinary := fmt.Errorf("xai websockets executor: unexpected binary message")
-				sess.markTerminalError(conn, errBinary)
-				invalidate := func() {
-					e.invalidateUpstreamConn(sess, conn, "unexpected_binary", errBinary)
-				}
-				invalidated := false
-				ch, done := sess.activeForConn(conn)
-				if ch != nil {
-					invalidated = sendTerminalWebsocketRead(ch, done, codexWebsocketRead{conn: conn, err: errBinary}, invalidate)
-					if sess.clearActive(conn, ch) {
-						close(ch)
-					}
-				}
-				if !invalidated {
-					invalidate()
-				}
-				return
-			}
 			continue
 		}
 
@@ -1682,59 +1553,9 @@ func (e *XAIWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, co
 			continue
 		}
 		select {
-		case ch <- codexWebsocketRead{conn: conn, msgType: msgType, payload: payload}:
+		case ch <- codexWebsocketRead{conn: conn, payload: payload}:
 		case <-done:
 		}
-	}
-}
-
-func (e *XAIWebsocketsExecutor) invalidateUpstreamConn(sess *codexWebsocketSession, conn *websocket.Conn, reason string, err error) {
-	e.invalidateUpstreamConnWithNotify(sess, conn, reason, err, true)
-}
-
-func (e *XAIWebsocketsExecutor) invalidateUpstreamConnWithoutDisconnectNotify(sess *codexWebsocketSession, conn *websocket.Conn, reason string, err error) {
-	e.invalidateUpstreamConnWithNotify(sess, conn, reason, err, false)
-}
-
-func (e *XAIWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWebsocketSession, conn *websocket.Conn, reason string, err error, notify bool) {
-	if sess == nil || conn == nil {
-		return
-	}
-
-	sess.connMu.Lock()
-	current := sess.conn
-	authID := sess.authID
-	wsURL := sess.wsURL
-	sessionID := sess.sessionID
-	if current == nil || current != conn {
-		sess.connMu.Unlock()
-		return
-	}
-	lifecycle := sess.lifecycle
-	closer := sess.connCloser
-	sess.lifecycle = nil
-	sess.lifecycleModel = ""
-	sess.conn = nil
-	sess.connCloser = nil
-	sess.connCfg = nil
-	sess.hasConnCfg = false
-	if sess.readerConn == conn {
-		sess.readerConn = nil
-	}
-	sess.connMu.Unlock()
-
-	lastEvent := sess.getLastEventType(conn)
-	logXAIWebsocketDisconnectedWithLastEvent(sess, sessionID, authID, wsURL, reason, lastEvent, err)
-	if notify {
-		sess.notifyUpstreamDisconnect(err)
-	}
-	if closer != nil {
-		if errClose := closer.Close(); errClose != nil {
-			log.Errorf("xai websockets executor: close websocket error: %v", errClose)
-		}
-	}
-	if lifecycle != nil {
-		lifecycle.End(reason)
 	}
 }
 
@@ -1802,11 +1623,7 @@ func (e *XAIWebsocketsExecutor) CloseExecutionSession(sessionID string) {
 	deleteXAIWebsocketIDState(idStore, sessionID)
 	store.mu.Unlock()
 
-	e.closeExecutionSession(sess, "session_closed")
-}
-
-func (e *XAIWebsocketsExecutor) closeExecutionSession(sess *codexWebsocketSession, reason string) {
-	closeXAIWebsocketSession(sess, reason)
+	sess.close(e.Identifier(), "session_closed")
 }
 
 func (e *XAIWebsocketsExecutor) closeAllExecutionSessions(reason string) {
@@ -1826,48 +1643,7 @@ func (e *XAIWebsocketsExecutor) closeAllExecutionSessions(reason string) {
 	clearXAIWebsocketIDStates(idStore)
 	store.mu.Unlock()
 	for _, sess := range sessions {
-		closeXAIWebsocketSession(sess, reason)
-	}
-}
-
-func closeXAIWebsocketSession(sess *codexWebsocketSession, reason string) {
-	if sess == nil {
-		return
-	}
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = "session_closed"
-	}
-
-	sess.connMu.Lock()
-	conn := sess.conn
-	authID := sess.authID
-	wsURL := sess.wsURL
-	lifecycle := sess.lifecycle
-	closer := sess.connCloser
-	sess.lifecycle = nil
-	sess.lifecycleModel = ""
-	sess.conn = nil
-	sess.connCloser = nil
-	sess.connCfg = nil
-	sess.hasConnCfg = false
-	if sess.readerConn == conn {
-		sess.readerConn = nil
-	}
-	sessionID := sess.sessionID
-	sess.connMu.Unlock()
-
-	lastEvent := sess.getLastEventType(conn)
-	if conn != nil {
-		logXAIWebsocketDisconnectedWithLastEvent(sess, sessionID, authID, wsURL, reason, lastEvent, nil)
-		if closer != nil {
-			if errClose := closer.Close(); errClose != nil {
-				log.Errorf("xai websockets executor: close websocket error: %v", errClose)
-			}
-		}
-	}
-	if lifecycle != nil {
-		lifecycle.End(reason)
+		sess.close("xai", reason)
 	}
 }
 
@@ -1971,10 +1747,6 @@ func logXAIWebsocketTerminalResponse(sessionID string, authID string, wsURL stri
 	)
 }
 
-func logXAIWebsocketConnected(sessionID string, authID string, wsURL string) {
-	logXAIWebsocketConnectedWithReused(nil, sessionID, authID, wsURL, false)
-}
-
 func logXAIWebsocketConnectedWithReused(sess *codexWebsocketSession, sessionID string, authID string, wsURL string, reused bool) {
 	sessionStr := strings.TrimSpace(sessionID)
 	sessionKind := sessionObjectKind(sess)
@@ -1983,29 +1755,6 @@ func logXAIWebsocketConnectedWithReused(sess *codexWebsocketSession, sessionID s
 		return
 	}
 	log.Infof("xai websockets: upstream connected session=%s auth=%s url=%s session_object=%s reused=false", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind)
-}
-
-func logXAIWebsocketDisconnected(sessionID string, authID string, wsURL string, reason string, err error) {
-	logXAIWebsocketDisconnectedWithLastEvent(nil, sessionID, authID, wsURL, reason, "", err)
-}
-
-func logXAIWebsocketDisconnectedWithLastEvent(sess *codexWebsocketSession, sessionID string, authID string, wsURL string, reason string, lastEvent string, err error) {
-	sessionStr := strings.TrimSpace(sessionID)
-	sessionKind := sessionObjectKind(sess)
-	terminalStatus := isTerminalEvent(lastEvent)
-	if err != nil {
-		if lastEvent != "" {
-			log.Infof("xai websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus, err)
-			return
-		}
-		log.Infof("xai websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), err)
-		return
-	}
-	if lastEvent != "" {
-		log.Infof("xai websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus)
-		return
-	}
-	log.Infof("xai websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason))
 }
 
 // CloseXAIWebsocketSessionsForAuthID closes all active xAI upstream websocket sessions
@@ -2067,7 +1816,7 @@ func closeXAIWebsocketSessionsInStoreForAuthID(store *codexWebsocketSessionStore
 	store.mu.Unlock()
 
 	for i := range toClose {
-		closeXAIWebsocketSession(toClose[i], reason)
+		toClose[i].close("xai", reason)
 	}
 }
 
@@ -2167,6 +1916,13 @@ func (e *XAIAutoExecutor) UpstreamDisconnectChan(sessionID string) <-chan error 
 		return nil
 	}
 	return e.wsExec.UpstreamDisconnectChan(sessionID)
+}
+
+func (e *XAIAutoExecutor) UpstreamDisconnectGeneration(sessionID string) uint64 {
+	if e == nil || e.wsExec == nil {
+		return 0
+	}
+	return e.wsExec.UpstreamDisconnectGeneration(sessionID)
 }
 
 func xaiWebsocketsEnabled(auth *cliproxyauth.Auth) bool {

@@ -25,23 +25,29 @@ import (
 // Exercise both WebSocket endpoints with the real handler, manager and executor.
 // Only a later payload error on an opted-in duplex route is nonterminal.
 func TestResponsesSteeringErrorRecoveryIntegration(t *testing.T) {
+	const (
+		requestError   = `{"type":"error","status":400,"event_id":"rejected-create","error":{"type":"invalid_request_error","message":"Correct the request"}}`
+		failedResponse = `{"type":"response.failed","response":{"id":"rejected-create","error":{"type":"invalid_request_error","message":"Correct the request"}}}`
+		rateLimit      = `{"type":"error","status":429,"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"too many requests"}}`
+	)
 	for _, tc := range []struct {
-		name                            string
-		enabled, initial, upstreamClose bool
-		staleOAuthScope                 bool
+		name, rejection                                  string
+		enabled, initial, upstreamClose, staleOAuthScope bool
+		wantRecovery                                     bool
 	}{
-		{"later_error_corrected_create", true, false, false, false},
-		{"initial_error_remains_terminal", true, true, false, false},
-		{"disabled_error_remains_terminal", false, false, false, false},
-		{"later_error_then_upstream_close", true, false, true, false},
-		{"stale_oauth_scope_does_not_disable_shared_api_key_steering", true, false, false, true},
+		{name: "later_error_corrected_create", rejection: requestError, enabled: true, wantRecovery: true},
+		{name: "initial_error_remains_terminal", rejection: `{"type":"error","event_id":"initial","error":{"code":"context_length_exceeded","message":"Too long"}}`, enabled: true, initial: true},
+		{name: "disabled_error_remains_terminal", rejection: requestError},
+		{name: "later_error_then_upstream_close", rejection: requestError, enabled: true, upstreamClose: true},
+		{name: "later_rate_limit_ends_stream_once", rejection: rateLimit, enabled: true},
+		{name: "stale_oauth_scope_preserves_shared_api_key_steering", rejection: requestError, enabled: true, staleOAuthScope: true, wantRecovery: true},
+		{name: "later_failed_corrected_create", rejection: failedResponse, enabled: true, wantRecovery: true},
+		{name: "stale_oauth_scope_preserves_shared_api_key_failed_recovery", rejection: failedResponse, enabled: true, staleOAuthScope: true, wantRecovery: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var connections, frames atomic.Int32
 			done := make(chan struct{})
-			rejection := []byte(`{"type":"error","status":400,"event_id":"rejected-create","error":{"type":"invalid_request_error","message":"Correct the request"}}`)
-			effectiveSteering := tc.enabled
-			recoverable := effectiveSteering && !tc.initial && !tc.upstreamClose
+			rejection := []byte(tc.rejection)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)
 				connections.Add(1)
@@ -76,7 +82,7 @@ func TestResponsesSteeringErrorRecoveryIntegration(t *testing.T) {
 				if tc.upstreamClose {
 					return
 				}
-				if recoverable {
+				if tc.wantRecovery {
 					corrected := read()
 					if ojson.GetBytesNoCopy(corrected, "instructions").String() != "CORRECTED" {
 						t.Errorf("corrected create missing: %s", corrected)
@@ -125,7 +131,7 @@ func TestResponsesSteeringErrorRecoveryIntegration(t *testing.T) {
 			for {
 				_, p, e := c.ReadMessage()
 				if e != nil {
-					if recoverable {
+					if tc.wantRecovery {
 						t.Fatalf("socket closed before corrected create completed: %v", e)
 					}
 					if netErr, ok := e.(interface{ Timeout() bool }); ok && netErr.Timeout() {
@@ -141,12 +147,12 @@ func TestResponsesSteeringErrorRecoveryIntegration(t *testing.T) {
 						completed = ojson.GetBytesNoCopy(p, "response.output.0.content.0.text").String() == "RECOVERED"
 						_ = c.Close()
 					}
-				case "error":
+				case "error", "response.failed":
 					errorsSeen++
-					if effectiveSteering && !tc.initial && !bytes.Equal(p, rejection) {
-						t.Errorf("recoverable error payload changed: %s", p)
+					if tc.enabled && !bytes.Equal(p, rejection) {
+						t.Errorf("upstream error payload changed: %s", p)
 					}
-					if recoverable {
+					if tc.wantRecovery {
 						send("CORRECTED")
 					}
 				}
@@ -154,8 +160,8 @@ func TestResponsesSteeringErrorRecoveryIntegration(t *testing.T) {
 					break
 				}
 			}
-			if errorsSeen != 1 || completed != recoverable {
-				t.Fatalf("errors=%d completed=%t want completed=%t", errorsSeen, completed, recoverable)
+			if errorsSeen != 1 || completed != tc.wantRecovery {
+				t.Fatalf("errors=%d completed=%t want completed=%t", errorsSeen, completed, tc.wantRecovery)
 			}
 			select {
 			case <-done:
@@ -165,7 +171,7 @@ func TestResponsesSteeringErrorRecoveryIntegration(t *testing.T) {
 			wantFrames := int32(2)
 			if tc.initial {
 				wantFrames = 1
-			} else if recoverable {
+			} else if tc.wantRecovery {
 				wantFrames = 3
 			}
 			if connections.Load() != 1 || frames.Load() != wantFrames {
@@ -175,43 +181,64 @@ func TestResponsesSteeringErrorRecoveryIntegration(t *testing.T) {
 	}
 }
 
-func TestResponsesWebsocketClosesOnIdleCodexDisconnect(t *testing.T) {
+func TestResponsesWebsocketIdleCodexDisconnect(t *testing.T) {
 	for _, tc := range []struct {
-		name, yaml string
-		oauth      bool
+		name, yaml    string
+		oauth, duplex bool
 	}{
-		{"legacy_disabled_api_key", "codex: {response-steering: false}\n", false},
-		{"legacy_enabled_api_key", "codex: {response-steering: true}\n", false},
-		{"v8_enabled_api_key", "oauth: {providers: {codex: {response-steering: true}}}\n", false},
-		{"v8_enabled_oauth", "oauth: {providers: {codex: {response-steering: true}}}\n", true},
-		{"upstream_enabled_api_key", "upstream: {codex: {response-steering: true}}\n", false},
-		{"upstream_enabled_oauth", "upstream: {codex: {response-steering: true}}\n", true},
+		{"legacy_disabled_api_key", "codex: {response-steering: false}\n", false, false},
+		{"legacy_enabled_api_key", "codex: {response-steering: true}\n", false, true},
+		{"v8_enabled_api_key", "oauth: {providers: {codex: {response-steering: true}}}\n", false, true},
+		{"v8_disabled_oauth", "oauth: {providers: {codex: {response-steering: false}}}\n", true, false},
+		{"v8_enabled_oauth", "oauth: {providers: {codex: {response-steering: true}}}\n", true, true},
+		{"upstream_enabled_api_key", "upstream: {codex: {response-steering: true}}\n", false, true},
+		{"upstream_enabled_oauth", "upstream: {codex: {response-steering: true}}\n", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			closeUpstream := make(chan struct{})
+			upstreamClosed := make(chan struct{})
+			var connections atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 				if err != nil {
 					t.Error(err)
 					return
 				}
+				connection := connections.Add(1)
 				defer func() {
 					if errClose := conn.Close(); errClose != nil {
 						t.Errorf("close upstream: %v", errClose)
 					}
+					if connection == 1 {
+						close(upstreamClosed)
+					}
 				}()
-				if _, _, errRead := conn.ReadMessage(); errRead != nil {
+				_, body, errRead := conn.ReadMessage()
+				if errRead != nil {
 					t.Errorf("read initial request: %v", errRead)
 					return
 				}
+				responseID := "first"
+				if connection > 1 {
+					responseID = "recovered"
+					if ojson.GetBytes(body, "previous_response_id").Exists() ||
+						ojson.GetBytes(body, "input.#").Int() != 2 ||
+						ojson.GetBytes(body, "input.0.content.0.text").String() != "first" ||
+						ojson.GetBytes(body, "input.1.content.0.text").String() != "next" {
+						t.Errorf("recreated upstream requires the full transcript: %s", body)
+					}
+				}
 				for _, payload := range []string{
-					`{"type":"response.created","response":{"id":"first","output":[]}}`,
-					`{"type":"response.completed","response":{"id":"first","output":[]}}`,
+					fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"output":[]}}`, responseID),
+					fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"output":[]}}`, responseID),
 				} {
 					if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(payload)); errWrite != nil {
 						t.Errorf("write response: %v", errWrite)
 						return
 					}
+				}
+				if connection > 1 {
+					return
 				}
 				// Close only after the client receives the completed response.
 				select {
@@ -266,7 +293,7 @@ func TestResponsesWebsocketClosesOnIdleCodexDisconnect(t *testing.T) {
 			if err = conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			request := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[]}`, model)
+			request := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"role":"user","content":[{"type":"input_text","text":"first"}]}]}`, model)
 			if err = conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
 				t.Fatal(err)
 			}
@@ -280,6 +307,27 @@ func TestResponsesWebsocketClosesOnIdleCodexDisconnect(t *testing.T) {
 				}
 			}
 			close(closeUpstream)
+			<-upstreamClosed
+			if !tc.duplex {
+				// Ordinary sessions recover on the same downstream socket; the new
+				// upstream must receive a full replay with the old parent removed.
+				next := fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"first","input":[{"role":"user","content":[{"type":"input_text","text":"next"}]}]}`, model)
+				if err = conn.WriteMessage(websocket.TextMessage, []byte(next)); err != nil {
+					t.Fatal(err)
+				}
+				for {
+					_, payload, errRead := conn.ReadMessage()
+					if errRead != nil {
+						t.Fatalf("read recovered response: %v", errRead)
+					}
+					if ojson.GetBytes(payload, "type").String() == "response.completed" {
+						if ojson.GetBytes(payload, "response.id").String() != "recovered" || connections.Load() != 2 {
+							t.Fatalf("recovery response=%s connections=%d", payload, connections.Load())
+						}
+						return
+					}
+				}
+			}
 			_, _, err = conn.ReadMessage()
 			var closeErr *websocket.CloseError
 			if !errors.As(err, &closeErr) {

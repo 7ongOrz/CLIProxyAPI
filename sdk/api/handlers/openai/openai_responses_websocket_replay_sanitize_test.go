@@ -3,7 +3,6 @@ package openai
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/MoeForge/moego/ojson"
 )
@@ -28,7 +27,7 @@ func TestMergeResponsesWebsocketInputDropsReplayedContentTokenCount(t *testing.T
 	// The client-sent append item carries the field as well: client state is never rewritten.
 	raw := []byte(`{"type":"response.create","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1","internal_chat_message_metadata_passthrough":{"content_token_count":99}}]}`)
 
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+	normalized, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput, false)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -120,70 +119,41 @@ func TestMergeResponsesWebsocketInputDropsReplayedContentTokenCount(t *testing.T
 	}
 }
 
-// TestResponsesWebsocketToolCacheSanitizesTransactionalLifecycle locks the
-// recordResponse -> commit -> default cache -> repair path of issue #7146,
-// including a large argument payload and item-level payload events.
+// Replayed calls retain their arguments and omit output-only token counts (#7146).
 func TestResponsesWebsocketToolCacheSanitizesTransactionalLifecycle(t *testing.T) {
-	sessionKey := "session-7146-transaction"
-	defer defaultWebsocketToolOutputCache.deleteSession(sessionKey)
-	defer defaultWebsocketToolCallCache.deleteSession(sessionKey)
+	var cache responsesWebsocketToolCache
 
 	largeArgument := strings.Repeat("x", 64<<10)
-	turn := newResponsesWebsocketToolCacheTurn(sessionKey)
-	turn.recordResponse([]byte(`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"lookup","arguments":"` + largeArgument + `","\u0069nternal_chat_message_metadata_passthrough":{"turn_id":"tx","content_token_count":9}}}`))
-	turn.recordResponse([]byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc-2","call_id":"call-2","name":"grep","arguments":"{}","internal_chat_message_metadata_passthrough":{"content_token_count":2}}]}}`))
+	turn := cache.beginTurn(false)
+	var output responsesWebsocketOutput
+	output.addDone([]byte(`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"lookup","arguments":"`+largeArgument+`","\u0069nternal_chat_message_metadata_passthrough":{"turn_id":"tx","content_token_count":9}}}`), turn)
+	output.complete([]byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc-2","call_id":"call-2","name":"grep","arguments":"{}","internal_chat_message_metadata_passthrough":{"content_token_count":2}}]}}`), turn)
 	turn.commit()
 
-	repaired := repairResponsesWebsocketToolCallsWithoutRecording(sessionKey, []byte(`{"input":[{"type":"function_call_output","call_id":"call-1","output":"ok"},{"type":"function_call_output","call_id":"call-2","output":"ok"}]}`))
+	repaired, _ := cache.prepareFallbackTurn([]byte(`{"input":[{"type":"function_call_output","call_id":"call-1","output":"ok"},{"type":"function_call_output","call_id":"call-2","output":"ok"}]}`), false)
 	input := ojson.GetBytesNoCopy(repaired, "input").Array()
 	if len(input) != 4 {
 		t.Fatalf("repaired input len = %d, want 4: %s", len(input), repaired)
 	}
-	if injected := input[0]; injected.Get("internal_chat_message_metadata_passthrough.content_token_count").Exists() || injected.Get("internal_chat_message_metadata_passthrough.turn_id").String() != "tx" || len(injected.Get("arguments").String()) != len(largeArgument) {
+	if injected := input[0]; injected.Get("type").String() != "function_call" ||
+		injected.Get("name").String() != "lookup" || injected.Get("arguments").String() != largeArgument ||
+		injected.Get("internal_chat_message_metadata_passthrough.content_token_count").Exists() ||
+		injected.Get("internal_chat_message_metadata_passthrough.turn_id").String() != "tx" {
 		t.Fatalf("transactional upstream call was not sanitized intact: %s", injected.Raw)
 	}
-	if injected := input[2]; injected.Get("internal_chat_message_metadata_passthrough").Exists() {
+	if injected := input[2]; injected.Get("type").String() != "function_call" || injected.Get("internal_chat_message_metadata_passthrough").Exists() {
 		t.Fatalf("emptied transactional passthrough must be dropped: %s", injected.Raw)
 	}
 }
 
-// TestResponsesWebsocketToolCachePreservesClientItems keeps the client-data
-// boundary of issue #7146: only tool calls recorded from upstream response
-// payloads are sanitized, while client tool results round-trip unchanged
-// through the repair cache.
+// Client tool results retain their metadata when replayed from the cache.
 func TestResponsesWebsocketToolCachePreservesClientItems(t *testing.T) {
-	outputCache := newWebsocketToolOutputCache(time.Minute, 10)
-	callCache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-7146-client"
+	var cache responsesWebsocketToolCache
 
-	warmPayload := []byte(`{"input":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call-1","id":"fco-1","output":"ok","internal_chat_message_metadata_passthrough":{"content_token_count":42,"turn_id":"client"}}]}`)
-	repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, warmPayload)
-
-	raw := []byte(`{"input":[{"type":"function_call","id":"fc-next","call_id":"call-1","name":"lookup","arguments":"{}"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 2 {
-		t.Fatalf("repaired input len = %d, want 2: %s", len(input), repaired)
-	}
-	if input[1].Get("internal_chat_message_metadata_passthrough.content_token_count").Int() != 42 ||
-		input[1].Get("internal_chat_message_metadata_passthrough.turn_id").String() != "client" {
-		t.Fatalf("client tool output must not be sanitized through the cache: %s", input[1].Raw)
-	}
-}
-
-// TestResponsesWebsocketToolCachePreservesTransactionalClientItems verifies
-// the same client boundary through prepareResponsesWebsocketFallbackTurn and
-// commit into the default caches.
-func TestResponsesWebsocketToolCachePreservesTransactionalClientItems(t *testing.T) {
-	const sessionKey = "session-7146-transaction-client"
-	defer defaultWebsocketToolOutputCache.deleteSession(sessionKey)
-	defer defaultWebsocketToolCallCache.deleteSession(sessionKey)
-
-	_, turn := prepareResponsesWebsocketFallbackTurn(sessionKey, []byte(`{"input":[{"type":"function_call_output","call_id":"call-1","id":"fco-1","output":"ok","internal_chat_message_metadata_passthrough":{"content_token_count":42,"turn_id":"client"}}]}`))
+	_, turn := cache.prepareFallbackTurn([]byte(`{"input":[{"type":"function_call_output","call_id":"call-1","id":"fco-1","output":"ok","internal_chat_message_metadata_passthrough":{"content_token_count":42,"turn_id":"client"}}]}`), false)
 	turn.commit()
 
-	repaired := repairResponsesWebsocketToolCallsWithoutRecording(sessionKey, []byte(`{"input":[{"type":"function_call","id":"fc-next","call_id":"call-1","name":"lookup","arguments":"{}"}]}`))
+	repaired, _ := cache.prepareFallbackTurn([]byte(`{"input":[{"type":"function_call","id":"fc-next","call_id":"call-1","name":"lookup","arguments":"{}"}]}`), false)
 	input := ojson.GetBytesNoCopy(repaired, "input").Array()
 	if len(input) != 2 || input[1].Get("internal_chat_message_metadata_passthrough.content_token_count").Int() != 42 || input[1].Get("internal_chat_message_metadata_passthrough.turn_id").String() != "client" {
 		t.Fatalf("transactional client output must not be sanitized: %s", repaired)
@@ -204,41 +174,5 @@ func TestResponsesWebsocketReplaySanitizedItemLeavesInvalidJSONUnchanged(t *test
 		if cleaned != invalid {
 			t.Fatalf("invalid item mutated: in=%q out=%q", invalid, cleaned)
 		}
-		if cleanedBytes := responsesWebsocketReplaySanitizedBytes([]byte(invalid)); string(cleanedBytes) != invalid {
-			t.Fatalf("invalid bytes mutated: in=%q out=%q", invalid, cleanedBytes)
-		}
-	}
-}
-
-// TestResponsesWebsocketToolCacheStripsContentTokenCount covers the second replay
-// carrier of issue #7146: tool calls recorded from upstream payloads into the
-// repair cache must be sanitized before being re-inserted into a later request.
-func TestResponsesWebsocketToolCacheStripsContentTokenCount(t *testing.T) {
-	outputCache := newWebsocketToolOutputCache(time.Minute, 10)
-	callCache := newWebsocketToolOutputCache(time.Minute, 10)
-	sessionKey := "session-7146"
-
-	recordResponsesWebsocketToolCallsFromPayloadWithCache(callCache, sessionKey, []byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"lookup","arguments":"{}","internal_chat_message_metadata_passthrough":{"turn_id":"turn-1","content_token_count":9}},{"type":"function_call","id":"fc-2","call_id":"call-2","name":"grep","arguments":"{}","internal_chat_message_metadata_passthrough":{"content_token_count":2}}]}}`))
-
-	raw := []byte(`{"input":[{"type":"function_call_output","call_id":"call-1","output":"ok"},{"type":"function_call_output","call_id":"call-2","output":"ok"}]}`)
-	repaired := repairResponsesWebsocketToolCallsWithCaches(outputCache, callCache, sessionKey, raw)
-
-	input := ojson.GetBytesNoCopy(repaired, "input").Array()
-	if len(input) != 4 {
-		t.Fatalf("repaired input len = %d, want 4: %s", len(input), repaired)
-	}
-	for index, item := range input {
-		if item.Get("internal_chat_message_metadata_passthrough.content_token_count").Exists() {
-			t.Fatalf("repaired input[%d] must not carry content_token_count: %s", index, repaired)
-		}
-	}
-	if injected := input[0]; injected.Get("type").String() != "function_call" ||
-		injected.Get("internal_chat_message_metadata_passthrough.turn_id").String() != "turn-1" ||
-		injected.Get("name").String() != "lookup" {
-		t.Fatalf("inserted cached call must keep other fields: %s", injected.Raw)
-	}
-	if injected := input[2]; injected.Get("type").String() != "function_call" ||
-		injected.Get("internal_chat_message_metadata_passthrough").Exists() {
-		t.Fatalf("passthrough object emptied by removal must be dropped from inserted call: %s", injected.Raw)
 	}
 }

@@ -236,7 +236,7 @@ func TestIssue8816_RecordCanceledUpstreamTerminalErrors(t *testing.T) {
 				remaining <- cliproxyexecutor.StreamChunk{Err: tc.err}
 				close(remaining)
 				streamRes := manager.wrapStreamResultWithCancel(
-					ctx,
+					ctx, ctx,
 					auth,
 					"antigravity",
 					model,
@@ -260,7 +260,7 @@ func TestIssue8816_RecordCanceledUpstreamTerminalErrors(t *testing.T) {
 				remaining <- cliproxyexecutor.StreamChunk{Err: tc.err}
 				close(remaining)
 				streamRes := manager.wrapStreamResultWithCancel(
-					ctx,
+					ctx, ctx,
 					auth,
 					"antigravity",
 					model,
@@ -286,7 +286,7 @@ func TestIssue8816_RecordCanceledUpstreamTerminalErrors(t *testing.T) {
 				remaining <- cliproxyexecutor.StreamChunk{Err: tc.err}
 				close(remaining)
 				streamRes := manager.wrapStreamResultWithCancel(
-					ctx,
+					ctx, ctx,
 					auth,
 					"antigravity",
 					model,
@@ -537,7 +537,7 @@ func TestIssue8816_PostTerminalSuccessAndLateCanceledErrorRecordSingleOutcome(t 
 		remaining := make(chan cliproxyexecutor.StreamChunk)
 		execSeq := manager.nextExecutionSeq()
 		streamRes := manager.wrapStreamResultWithCancel(
-			ctx,
+			ctx, ctx,
 			auth,
 			"antigravity",
 			model,
@@ -607,7 +607,7 @@ func TestIssue8816_PostTerminalSuccessAndLateCanceledErrorRecordSingleOutcome(t 
 
 		remaining := make(chan cliproxyexecutor.StreamChunk)
 		streamRes := manager.wrapStreamResultWithCancel(
-			ctx,
+			ctx, ctx,
 			auth,
 			"antigravity",
 			model,
@@ -700,7 +700,7 @@ func TestIssue8816_PostTerminalSuccessAndLateCanceledErrorRecordSingleOutcome(t 
 				remaining := make(chan cliproxyexecutor.StreamChunk)
 				execSeq := manager.nextExecutionSeq()
 				streamRes := manager.wrapStreamResultWithCancel(
-					ctx,
+					ctx, ctx,
 					auth,
 					"antigravity",
 					model,
@@ -819,7 +819,7 @@ func TestIssue8816_PostTerminalSuccessAndLateCanceledErrorRecordSingleOutcome(t 
 				remaining := make(chan cliproxyexecutor.StreamChunk)
 				execSeq := manager.nextExecutionSeq()
 				streamRes := manager.wrapStreamResultWithCancel(
-					ctx,
+					ctx, ctx,
 					auth,
 					"antigravity",
 					model,
@@ -878,4 +878,68 @@ func TestIssue8816_PostTerminalSuccessAndLateCanceledErrorRecordSingleOutcome(t 
 			})
 		}
 	})
+}
+
+func TestCanceledWebsocketResultPreservesCooldown(t *testing.T) {
+	for _, delivery := range []string{"buffered", "queued", "late"} {
+		t.Run(delivery, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			hook := &issue8816ResultCollectorHook{sigCh: make(chan Result, 2)}
+			manager := NewManager(nil, nil, hook)
+			auth := &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive}
+			if _, err := manager.Register(context.Background(), auth); err != nil {
+				t.Fatal(err)
+			}
+			const model = "canceled-websocket-result"
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, "codex", []*registry.ModelInfo{{ID: model}})
+			defer registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+			failure := cliproxyexecutor.StreamChunk{
+				Payload:   []byte(`{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"rate limited"}}`),
+				ResultErr: &issue8816RetryAfterErr{retryAfter: time.Minute},
+			}
+			buffered := []cliproxyexecutor.StreamChunk{{Payload: []byte(`{"type":"response.created"}`)}}
+			remaining := make(chan cliproxyexecutor.StreamChunk, 1)
+			switch delivery {
+			case "buffered":
+				buffered = append(buffered, failure)
+				close(remaining)
+			case "queued":
+				remaining <- failure
+				close(remaining)
+			}
+			stopped := make(chan struct{})
+			var stopOnce sync.Once
+			stream := manager.wrapStreamResultWithCancel(ctx, ctx, auth, "codex", model, model, nil, buffered, remaining,
+				OAuthModelAliasResult{}, false, cliproxyexecutor.Options{}, manager.nextExecutionSeq(),
+				func() { stopOnce.Do(func() { close(stopped) }) })
+			// Wait for cancellation before reading so created cannot reach downstream.
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stream cancellation stalled")
+			}
+			for range stream.Chunks {
+			}
+			if delivery == "late" {
+				remaining <- failure
+				close(remaining)
+			}
+			select {
+			case result := <-hook.sigCh:
+				if result.Success || result.Error == nil || result.Error.HTTPStatus != http.StatusTooManyRequests || result.RetryAfter == nil || *result.RetryAfter != time.Minute {
+					t.Fatalf("upstream cooldown result = %+v", result)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("upstream ResultErr was lost after cancellation")
+			}
+			current, ok := manager.GetByID(auth.ID)
+			if !ok || current.ModelStates[model] == nil || !current.ModelStates[model].NextRetryAfter.After(time.Now()) {
+				t.Fatalf("credential cooldown missing: %+v", current)
+			}
+			if results := hook.snapshot(); len(results) != 1 {
+				t.Fatalf("recorded %d results, want one", len(results))
+			}
+		})
+	}
 }

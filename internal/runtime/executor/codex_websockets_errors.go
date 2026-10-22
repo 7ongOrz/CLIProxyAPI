@@ -2,20 +2,32 @@ package executor
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
 type statusErrWithHeaders struct {
 	statusErr
 	headers http.Header
+}
+
+func codexMissingRequiredWebsocketError(turn helps.CodexInstructionTurn) error {
+	if err := turn.OnConnection(nil); err != nil {
+		return err
+	}
+	return cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
 }
 
 func (e statusErrWithHeaders) Headers() http.Header {
@@ -29,48 +41,25 @@ func parseCodexWebsocketError(payload []byte) (error, bool) {
 	return parseCodexWebsocketErrorWithCooling(payload, false)
 }
 
-func codexWebsocketErrorStatus(payload []byte) int {
-	for _, path := range []string{"status", "status_code"} {
-		if status := int(ojson.GetBytesNoCopy(payload, path).Int()); status > 0 {
-			return status
-		}
-	}
-	for _, path := range []string{
-		"body.status", "body.status_code",
-		"error.status", "error.status_code",
-		"body.error.status", "body.error.status_code",
-		"response.error.status", "response.error.status_code",
-	} {
-		if status := int(ojson.GetBytesNoCopy(payload, path).Int()); status >= 400 && status <= 599 {
-			return status
-		}
-	}
-	return 0
-}
-
 func codexWebsocketErrorStatusWithHeaders(payload []byte, headers http.Header) int {
-	if status := codexWebsocketErrorStatus(payload); status > 0 {
+	if status := clienterror.CodexErrorStatus(payload); status > 0 {
 		return status
+	}
+	switch clienterror.ClassifyCodexWebsocketError(string(payload)) {
+	case clienterror.CodexWebsocketConnectionLimitReached:
+		return http.StatusTooManyRequests
+	case clienterror.CodexPreviousResponseNotFound:
+		return http.StatusBadRequest
 	}
 	if len(headers) == 0 {
 		return 0
-	}
-	return inferCodexWebsocketErrorStatus(payload)
-}
-
-func inferCodexWebsocketErrorStatus(payload []byte) int {
-	if isCodexWebsocketConnectionLimitError(payload) {
-		return http.StatusTooManyRequests
 	}
 	body, ok := codexTerminalFailureBody(payload)
 	if !ok {
 		return 0
 	}
-	if isCodexUsageLimitError(body) || isCodexAccountQuotaError(body) || isCodexTransientCapacityError(body) {
-		return http.StatusTooManyRequests
-	}
-	if codexTerminalErrorIsContextLength(body) {
-		return http.StatusBadRequest
+	if status := clienterror.CodexFailureStatus(body); status > 0 {
+		return status
 	}
 	if code, _, classified := codexStatusErrorClassification(http.StatusBadRequest, body); classified {
 		if code == "auth_unavailable" {
@@ -83,39 +72,39 @@ func inferCodexWebsocketErrorStatus(payload []byte) int {
 	if errorType == "service_unavailable_error" || errorCode == "server_is_overloaded" {
 		return http.StatusServiceUnavailable
 	}
-	return codexTerminalFailureStatus(body)
+	return http.StatusBadGateway
 }
 
-func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool) (error, bool) {
+func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool) (cliproxyexecutor.StatusError, bool) {
 	if len(payload) == 0 {
 		return nil, false
 	}
 	if helps.CodexResponseEventType(payload) != "error" {
 		return nil, false
 	}
-	headers := parseCodexWebsocketErrorHeaders(payload)
+	headers := clienterror.CodexWebsocketErrorHeaders(payload)
 	status := codexWebsocketErrorStatusWithHeaders(payload, headers)
 	if status <= 0 {
 		return nil, false
 	}
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
-	_, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
+	limit, credentialScoped := codexQuotaErrorScope(out, modelLevelCooling)
 	errCode := status
-	if isAccountQuota {
+	if limit == clienterror.CodexAccountQuota {
 		errCode = http.StatusTooManyRequests
 	}
 	statusError := statusErr{
 		code:               errCode,
 		msg:                string(out),
 		credentialScoped:   credentialScoped,
-		transientRateLimit: transientCapacity && errCode == http.StatusTooManyRequests,
+		transientRateLimit: limit == clienterror.CodexTransientCapacity && errCode == http.StatusTooManyRequests,
 	}
 	// Hint precedence: the quota body reset wins, then the connection-limit
 	// immediate-retry contract, then the generic Retry-After header.
 	if retryAfter := parseCodexRetryAfter(errCode, out, time.Now()); retryAfter != nil {
 		statusError.retryAfter = retryAfter
-	} else if isCodexWebsocketConnectionLimitError(payload) {
+	} else if clienterror.ClassifyCodexWebsocketError(string(payload)) == clienterror.CodexWebsocketConnectionLimitReached {
 		retryAfter := time.Duration(0)
 		statusError.retryAfter = &retryAfter
 	} else if shouldParseCodexRetryAfterHeader(errCode) {
@@ -129,83 +118,137 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 	}, true
 }
 
-func clearCodexReasoningReplayOnWebsocketError(ctx context.Context, scope codexReasoningReplayScope, payload []byte) error {
-	headers := parseCodexWebsocketErrorHeaders(payload)
-	status := codexWebsocketErrorStatusWithHeaders(payload, headers)
-	if status <= 0 {
-		return nil
+func parseCodexResponseIncomplete(payload []byte) (statusErr, bool) {
+	if len(payload) == 0 || strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String()) != "response.incomplete" {
+		return statusErr{}, false
 	}
-	return clearCodexReasoningReplayOnInvalidSignature(ctx, scope, status, buildCodexWebsocketErrorPayload(payload, status))
+	reason := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "response.incomplete_details.reason").String())
+	if reason == "interrupted" {
+		return statusErr{}, false
+	}
+	if reason == "" {
+		reason = "unknown"
+	}
+	doc := ojson.NewDocString(`{"error":{"type":"invalid_request_error","code":"response_incomplete"}}`)
+	_ = doc.Set("error.message", fmt.Sprintf("Incomplete response returned, reason: %s", reason))
+	return newCodexStatusErr(http.StatusBadRequest, doc.Bytes()), true
+}
+
+// Keep the upstream error and its body together. Only single-turn consumers
+// can request transcript replay, while duplex consumers use the upstream error.
+type codexWebsocketTerminalFailure struct {
+	upstreamErr cliproxyexecutor.StatusError
+	body        []byte
+	reason      string
+}
+
+func parseCodexWebsocketTerminalFailure(payload []byte, modelLevelCooling bool) (codexWebsocketTerminalFailure, bool) {
+	if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, modelLevelCooling); ok {
+		return codexWebsocketTerminalFailure{
+			upstreamErr: wsErr,
+			body:        []byte(wsErr.Error()),
+			reason:      "upstream_error",
+		}, true
+	}
+	streamErr, body, ok := codexTerminalFailureErrWithCooling(payload, modelLevelCooling)
+	if !ok {
+		return codexWebsocketTerminalFailure{}, false
+	}
+	reason := "terminal_failure"
+	if helps.CodexResponseEventType(payload) == "response.failed" {
+		reason = "response_failed"
+	}
+	return codexWebsocketTerminalFailure{upstreamErr: streamErr, body: body, reason: reason}, true
+}
+
+func (f codexWebsocketTerminalFailure) clearInvalidReasoningReplay(ctx context.Context, scope codexReasoningReplayScope) error {
+	return clearCodexReasoningReplayOnInvalidSignature(ctx, scope, f.upstreamErr.StatusCode(), f.body)
+}
+
+// Replaying a turn retains its lifecycle. Other failures release it, with
+// the caller choosing when to deliver the error and detach the connection.
+func (f codexWebsocketTerminalFailure) resolveTurn(ctx context.Context, payload []byte, defaultMode websocketDropMode) (turnErr error, reason string, mode websocketDropMode) {
+	status := f.upstreamErr.StatusCode()
+	code := clienterror.ClassifyCodexWebsocketError(string(payload))
+	missingResponse := code == clienterror.CodexPreviousResponseNotFound && status == http.StatusBadRequest
+	if cliproxyexecutor.DownstreamWebsocket(ctx) && (missingResponse || code == clienterror.CodexWebsocketConnectionLimitReached) {
+		replay := &cliproxyexecutor.WebsocketTranscriptReplayError{Reason: string(code), Cause: f.upstreamErr}
+		return replay, "transcript_replay", wsDropForRecovery
+	}
+	if defaultMode == wsDropQuiet {
+		return f.upstreamErr, f.reason, wsDropQuiet
+	}
+	switch status {
+	case http.StatusUnauthorized:
+		return f.upstreamErr, "upstream_unauthorized", wsDropQuiet
+	case http.StatusPaymentRequired:
+		return f.upstreamErr, "upstream_payment_required", wsDropQuiet
+	case http.StatusForbidden:
+		return f.upstreamErr, "upstream_forbidden", wsDropQuiet
+	case http.StatusTooManyRequests:
+		return f.upstreamErr, "upstream_rate_limited", wsDropQuiet
+	}
+	if code == clienterror.CodexPreviousResponseNotFound {
+		return f.upstreamErr, string(code), wsDropQuiet
+	}
+	return f.upstreamErr, f.reason, wsDropNotifyDownstream
+}
+
+func codexWebsocketRequestNeedsTranscriptReplayOnReset(payload []byte) bool {
+	return strings.TrimSpace(ojson.GetBytesNoCopy(payload, "previous_response_id").String()) != ""
+}
+
+// A canceled single-turn request can still produce frames upstream. Retire its
+// socket before the next turn can register a reader for those frames.
+func (e *CodexWebsocketsExecutor) readTurnPayload(ctx context.Context, sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead, replayable bool, turn *helps.CodexInstructionTurn) ([]byte, error) {
+	var payload []byte
+	errRead := ctx.Err()
+	if errRead == nil {
+		payload, errRead = sess.readPayload(ctx, conn, readCh)
+	}
+	if errRead == nil {
+		return payload, nil
+	}
+	if errCtx := ctx.Err(); errCtx != nil {
+		sess.dropUpstreamConn(e.Identifier(), conn, "context_done", errCtx, wsDropQuiet)
+		return nil, errCtx
+	}
+
+	// The upstream reader already detached the failed socket.
+	stage := "read"
+	var reset codexWebsocketUpstreamResetError
+	if errors.As(errRead, &reset) {
+		stage = "read_reset"
+		switch {
+		case turn.ConnectionBound():
+			errRead = turn.ConnectionLost(errRead)
+		case replayable:
+			errRead = &cliproxyexecutor.WebsocketTranscriptReplayError{Reason: "read_error", Cause: errRead}
+		}
+	} else {
+		errRead = mapCodexWebsocketReadError(errRead)
+	}
+	helps.RecordAPIWebsocketError(ctx, e.cfg, stage, errRead)
+	return nil, errRead
 }
 
 func buildCodexWebsocketErrorPayload(payload []byte, status int) []byte {
-	doc := ojson.NewDocString(`{"type":"error"}`)
+	doc := clienterror.CodexErrorBody(payload)
+	if doc == nil {
+		doc = ojson.NewDocString(`{"error":{"type":"server_error"}}`)
+	}
+	if strings.TrimSpace(doc.Get("error.message").String()) == "" {
+		_ = doc.Set("error.message", http.StatusText(status))
+	}
+	_ = doc.Set("type", "error")
 	_ = doc.Set("status", status)
 	if seq := ojson.GetBytesNoCopy(payload, "sequence_number"); seq.Exists() {
 		_ = doc.Set("sequence_number", seq.Int())
 	}
-
-	fillBlankErrorMessage := func() {
-		if node := doc.Get("error"); !node.IsObject() {
-			scalar := ""
-			if node.Type != ojson.Null && strings.TrimSpace(node.String()) != "" {
-				scalar = node.String()
-			}
-			_ = doc.SetRawBytes("error", []byte(`{}`))
-			if scalar != "" {
-				_ = doc.Set("error.message", scalar)
-				return
-			}
-		}
-		if strings.TrimSpace(doc.Get("error.message").String()) != "" {
-			return
-		}
-		if code := strings.TrimSpace(doc.Get("error.code").String()); code != "" {
-			_ = doc.Set("error.message", codexPolicyFallbackMessage(code))
-		} else if errType := strings.TrimSpace(doc.Get("error.type").String()); errType != "" {
-			_ = doc.Set("error.message", errType)
-		} else {
-			_ = doc.Set("error.message", http.StatusText(status))
-		}
+	if body := ojson.GetBytesNoCopy(payload, "body"); body.Exists() {
+		_ = doc.SetRaw("body", body.Raw)
 	}
-
-	if bodyNode := ojson.GetBytesNoCopy(payload, "body"); bodyNode.Exists() {
-		_ = doc.SetRawBytes("body", []byte(bodyNode.Raw))
-		if bodyErrorNode := bodyNode.Get("error"); bodyErrorNode.Exists() && bodyErrorNode.Type != ojson.Null {
-			_ = doc.SetRawBytes("error", []byte(bodyErrorNode.Raw))
-			fillBlankErrorMessage()
-			return doc.Bytes()
-		}
-	}
-
-	for _, path := range []string{"error", "response.error"} {
-		if errNode := ojson.GetBytesNoCopy(payload, path); errNode.Exists() && errNode.Type != ojson.Null {
-			_ = doc.SetRawBytes("error", []byte(errNode.Raw))
-			fillBlankErrorMessage()
-			return doc.Bytes()
-		}
-	}
-	if topLevel := codexTerminalTopLevelErrorBody(payload); topLevel != nil {
-		_ = doc.SetRawBytes("error", []byte(topLevel.Get("error").Raw))
-		fillBlankErrorMessage()
-		return doc.Bytes()
-	}
-
-	_ = doc.Set("error.type", "server_error")
-	_ = doc.Set("error.message", http.StatusText(status))
 	return doc.Bytes()
-}
-
-func isCodexWebsocketConnectionLimitError(payload []byte) bool {
-	if len(payload) == 0 {
-		return false
-	}
-	for _, path := range []string{"error.code", "error.type", "body.error.code", "body.error.type", "code", "error"} {
-		if strings.TrimSpace(ojson.GetBytesNoCopy(payload, path).String()) == "websocket_connection_limit_reached" {
-			return true
-		}
-	}
-	return false
 }
 
 func shouldParseCodexRetryAfterHeader(statusCode int) bool {
@@ -223,54 +266,11 @@ func shouldParseCodexRetryAfterHeader(statusCode int) bool {
 	}
 }
 
-func parseCodexWebsocketErrorHeaders(payload []byte) http.Header {
-	if len(payload) == 0 {
-		return nil
-	}
-	mapped := make(http.Header)
-	seen := make(map[string]struct{})
-	for _, path := range []string{"headers", "body.headers", "error.headers", "body.error.headers", "response.error.headers"} {
-		headersNode := ojson.GetBytesNoCopy(payload, path)
-		if !headersNode.Exists() || !headersNode.IsObject() {
-			continue
-		}
-		headersNode.ForEach(func(key, value ojson.Result) bool {
-			name := strings.TrimSpace(key.String())
-			if name == "" {
-				return true
-			}
-			canonical := http.CanonicalHeaderKey(name)
-			if _, exists := seen[canonical]; exists {
-				return true
-			}
-			// Mark the header as seen before validating its value so an explicit outer
-			// blank or unsupported entry still shadows any nested fallback value.
-			seen[canonical] = struct{}{}
-			switch value.Type {
-			case ojson.String:
-				if v := strings.TrimSpace(value.String()); v != "" {
-					mapped.Set(strings.Clone(name), strings.Clone(v))
-				}
-			case ojson.Number, ojson.True, ojson.False:
-				if v := strings.TrimSpace(value.Raw); v != "" {
-					mapped.Set(strings.Clone(name), strings.Clone(v))
-				}
-			default:
-			}
-			return true
-		})
-	}
-	if len(mapped) == 0 {
-		return nil
-	}
-	return mapped
-}
-
 func normalizeCodexWebsocketCompletion(payload []byte) []byte {
 	if strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String()) == "response.done" {
-		updated, err := ojson.SetBytes(payload, "type", "response.completed")
-		if err == nil && len(updated) > 0 {
-			return updated
+		doc := ojson.NewDoc(payload)
+		if err := doc.Set("type", "response.completed"); err == nil {
+			return doc.Bytes()
 		}
 	}
 	return payload

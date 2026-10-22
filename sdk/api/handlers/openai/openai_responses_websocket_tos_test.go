@@ -653,7 +653,7 @@ func TestResponsesWebsocketTOSViolationRedactsPLTTokenInFrameAndLogs(t *testing.
 					}
 					close(dataCh)
 					close(errCh)
-					_, _, _, _, errFwd := h.forwardResponsesWebsocket(ctx, writer, func(...any) {}, dataCh, errCh, newInMemoryWebsocketTimelineLog(), "sess-plt-test")
+					_, _, _, errFwd := h.forwardResponsesWebsocket(ctx, writer, func(...any) {}, dataCh, errCh, nil, newInMemoryWebsocketTimelineLog(), "sess-plt-test")
 					if !errors.Is(errFwd, websocket.ErrCloseSent) {
 						serverDone <- fmt.Errorf("forwardResponsesWebsocket() err = %v, want %v", errFwd, websocket.ErrCloseSent)
 						return

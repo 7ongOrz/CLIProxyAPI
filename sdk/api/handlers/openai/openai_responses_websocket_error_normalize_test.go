@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,8 +12,16 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
 type codexWrappedWebsocketError struct {
@@ -28,7 +37,7 @@ type codexWrappedWebsocketErrorEvent struct {
 	Error  *codexWrappedWebsocketError `json:"error"`
 }
 
-func TestBuildResponsesWebsocketErrorPayloadNormalizesGoogleError(t *testing.T) {
+func TestBuildResponsesWebsocketErrorPayloadNormalizesProviderErrors(t *testing.T) {
 	tests := []struct {
 		name            string
 		status          int
@@ -41,6 +50,15 @@ func TestBuildResponsesWebsocketErrorPayloadNormalizesGoogleError(t *testing.T) 
 		wantPlanType    string
 		wantResetsInSec int64
 	}{
+		{
+			name:         "workspace_access_denied",
+			status:       http.StatusForbidden,
+			body:         `{"detail":{"code":"codex_workspace_access_denied","message":"Access denied."}}`,
+			wantStatus:   http.StatusForbidden,
+			wantCodeType: ojson.String,
+			wantCode:     "codex_workspace_access_denied",
+			wantMessage:  "Access denied.",
+		},
 		{
 			name:         "google_429_with_status",
 			status:       http.StatusTooManyRequests,
@@ -192,6 +210,15 @@ func TestBuildResponsesWebsocketErrorPayloadNormalizesGoogleError(t *testing.T) 
 	}
 }
 
+func TestResponsesWebsocketHeaderOnlyDenialPreservesPublicFields(t *testing.T) {
+	frame := []byte(`{"type":"error","status":"403","headers":{"X-Error-Json":"e30=","x-request-id":"r1"}}`)
+	got, err := normalizeResponsesWebsocketErrorPayload(frame, responsesWebsocketErrorMessageFromPayload(frame))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSONSemanticallyEqual(t, got, `{"type":"error","status":403,"headers":{"x-request-id":"r1"}}`)
+}
+
 func TestWriteResponsesWebsocketTerminalErrorNormalizesGoogle429Frame(t *testing.T) {
 	googleBody := `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`
 	googleFrame := []byte(`{"type":"error","status":429,"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`)
@@ -264,6 +291,121 @@ func TestWriteResponsesWebsocketTerminalErrorNormalizesGoogle429Frame(t *testing
 
 			if errSrv := <-serverDone; errSrv != nil {
 				t.Fatalf("server terminal write failed: %v", errSrv)
+			}
+		})
+	}
+}
+
+// Codex reads response.failed from response.error, including after output started.
+func TestForwardResponsesWebsocketPreservesFailedResponseEnvelope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name           string
+		errorJSON      string
+		wantCode       string
+		reconcileRetry bool
+		wantRetry      string
+	}{
+		{name: "native_failure", errorJSON: `{"code":"rate_limit_exceeded","message":"Too many requests"}`, wantCode: "rate_limit_exceeded"},
+		{name: "numeric_code", errorJSON: `{"code":429,"message":"Too many requests"}`, wantCode: "429"},
+		{name: "tos_failure", errorJSON: `{"code":"tos_violation","message":"Account suspended for TOS violation"}`, wantCode: "tos_violation"},
+		{name: "pool_retry_deadline", errorJSON: `{"code":"server_is_overloaded","message":"Server overloaded"}`, wantCode: "server_is_overloaded", reconcileRetry: true, wantRetry: "5"},
+		{name: "pool_retry_headers", errorJSON: `{"code":"server_is_overloaded","message":"Server overloaded","headers":{"Retry-After":"344","x-request-id":"req-failed"}}`, wantCode: "server_is_overloaded", reconcileRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pool *coreauth.Manager
+			if tc.reconcileRetry && tc.wantRetry == "" {
+				pool = coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+				pool.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(&config.Config{}))
+				for _, id := range []string{"failed-response-a", "failed-response-b"} {
+					if _, errRegister := pool.Register(context.Background(), &coreauth.Auth{ID: id, Provider: "codex", Status: coreauth.StatusActive}); errRegister != nil {
+						t.Fatal(errRegister)
+					}
+					registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: "failed-response-model"}})
+					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+				}
+			}
+			failed := ojson.NewDocString(`{"type":"response.failed","response":{"id":"resp-failed","status":"failed","output":[],"usage":{"output_tokens":3}}}`)
+			if errSet := failed.SetRaw("response.error", tc.errorJSON); errSet != nil {
+				t.Fatal(errSet)
+			}
+			failedPayload := failed.Bytes()
+			serverDone := make(chan error, 1)
+			h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, errUpgrade := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+				if errUpgrade != nil {
+					serverDone <- errUpgrade
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = r
+				data := make(chan []byte, 2)
+				data <- []byte(`data: {"type":"response.created","response":{"id":"resp-failed","status":"in_progress"}}` + "\n\n")
+				data <- append(append([]byte("data: "), failedPayload...), '\n', '\n')
+				close(data)
+				errs := make(chan *interfaces.ErrorMessage)
+				close(errs)
+				options := responsesWebsocketForwardOptions{allowTranscriptReplayBeforeOutput: true}
+				if tc.reconcileRetry {
+					options.reconcileError = func(err error) error {
+						if pool != nil {
+							return pool.AnnotateMidStreamOverloadRetryAfter(r.Context(), []string{"codex"}, "failed-response-model", coreexecutor.Options{}, "failed-response-a", err)
+						}
+						headers := http.Header{}
+						if tc.wantRetry != "" {
+							headers.Set("Retry-After", tc.wantRetry)
+						}
+						return issue8837SafeHeaderStatusError{status: http.StatusBadGateway, msg: err.Error(), safeHeaders: headers}
+					}
+				}
+				_, errMsg, replay, errForward := h.forwardResponsesWebsocket(ctx, newResponsesWebsocketWriter(conn), func(...interface{}) {}, data, errs, nil, nil, "failed-response", options)
+				if errMsg == nil || replay || !errors.Is(errForward, websocket.ErrCloseSent) {
+					serverDone <- fmt.Errorf("terminal failure: message=%v replay=%t err=%v", errMsg, replay, errForward)
+					return
+				}
+				serverDone <- nil
+			}))
+			defer server.Close()
+			conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			if errDial != nil {
+				t.Fatal(errDial)
+			}
+			defer func() { _ = conn.Close() }()
+			_, created, errRead := readResponsesWebsocketTestMessage(t, conn)
+			if errRead != nil || ojson.GetBytesNoCopy(created, "type").String() != "response.created" {
+				t.Fatalf("created event: %s, err=%v", created, errRead)
+			}
+			_, frame, errRead := readResponsesWebsocketTestMessage(t, conn)
+			if errRead != nil {
+				t.Fatal(errRead)
+			}
+			for path, want := range map[string]string{
+				"type": "response.failed", "response.id": "resp-failed", "response.status": "failed",
+				"response.error.code": tc.wantCode, "response.error.message": ojson.Get(tc.errorJSON, "message").String(),
+				"response.output": "[]", "response.usage.output_tokens": "3",
+			} {
+				if got := ojson.GetBytesNoCopy(frame, path).String(); got != want {
+					t.Fatalf("%s = %q, want %q; frame=%s", path, got, want, frame)
+				}
+			}
+			if ojson.GetBytesNoCopy(frame, "error").Exists() {
+				t.Fatalf("unexpected root error: %s", frame)
+			}
+			if tc.reconcileRetry {
+				if ojson.GetBytesNoCopy(frame, "response.error.headers.Retry-After").Exists() {
+					t.Fatalf("stale retry hint: %s", frame)
+				}
+				if got := ojson.GetBytesNoCopy(frame, "response.error.headers.retry-after").String(); got != tc.wantRetry {
+					t.Fatalf("retry hint = %q, want %q; frame=%s", got, tc.wantRetry, frame)
+				}
+				if got := ojson.GetBytesNoCopy(frame, "response.error.headers.x-request-id").String(); got != ojson.Get(tc.errorJSON, "headers.x-request-id").String() {
+					t.Fatalf("request ID = %q", got)
+				}
+			}
+			if errServer := receiveResponsesWebsocketTestError(t, serverDone); errServer != nil {
+				t.Fatal(errServer)
 			}
 		})
 	}

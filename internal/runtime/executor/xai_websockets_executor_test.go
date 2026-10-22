@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,6 +25,55 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+func TestXAIWebsocketRequestDoesNotSetCodexReadDeadline(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	serverErr := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			serverErr <- errUpgrade
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _, errRead := conn.ReadMessage()
+		serverErr <- errRead
+	}))
+	defer server.Close()
+
+	var trackedConn *websocketReadDeadlineConn
+	dialer := websocket.Dialer{
+		NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, errDial := (&net.Dialer{}).DialContext(ctx, network, address)
+			if errDial != nil {
+				return nil, errDial
+			}
+			trackedConn = &websocketReadDeadlineConn{Conn: conn}
+			return trackedConn, nil
+		},
+	}
+	conn, _, errDial := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if errDial != nil {
+		t.Fatalf("dial websocket: %v", errDial)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_, deadlineCallsBefore := trackedConn.readDeadline()
+	sess := &codexWebsocketSession{conn: conn}
+	configureXAIWebsocketConn(sess, conn)
+	readCh := sess.activate(conn)
+	defer sess.clearActive(conn, readCh)
+	if errWrite := writeXAIWebsocketMessage(sess, conn, []byte(`{"type":"response.create"}`)); errWrite != nil {
+		t.Fatalf("write websocket request: %v", errWrite)
+	}
+	_, deadlineCallsAfter := trackedConn.readDeadline()
+	if deadlineCallsAfter != deadlineCallsBefore {
+		t.Fatalf("read deadline calls = %d, want unchanged at %d", deadlineCallsAfter, deadlineCallsBefore)
+	}
+	if errRead := <-serverErr; errRead != nil {
+		t.Fatalf("read websocket request: %v", errRead)
+	}
+}
 
 func TestXAIWebsocketsEnabledForConfigAPIKey(t *testing.T) {
 	auth := &cliproxyauth.Auth{
@@ -67,6 +117,97 @@ func TestXAIAutoExecutorRequiredUpstreamWebsocketRejectsHTTPFallback(t *testing.
 	requestScoped, ok := errExecute.(cliproxyexecutor.RequestScopedError)
 	if !ok || !requestScoped.IsRequestScoped() {
 		t.Fatalf("ExecuteStream() error = %T, want request-scoped replay signal", errExecute)
+	}
+}
+
+func TestXAIWebsocketsExecuteStreamStopsAtTerminalResponse(t *testing.T) {
+	tests := []struct {
+		name       string
+		terminal   string
+		wantStatus int
+	}{
+		{
+			name:     "incomplete",
+			terminal: `{"type":"response.incomplete","response":{"id":"resp-1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9}}}`,
+		},
+		{
+			name:       "failed",
+			terminal:   `{"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"type":"authentication_error","code":"invalid_api_key","message":"invalid token"}}}`,
+			wantStatus: http.StatusUnauthorized,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+				if errUpgrade != nil {
+					t.Errorf("upgrade websocket: %v", errUpgrade)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				if _, _, errRead := conn.ReadMessage(); errRead != nil {
+					return
+				}
+				outputItem := []byte(`{"type":"response.output_item.done","output_index":0,"item":{"id":"msg-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}}`)
+				if errWrite := conn.WriteMessage(websocket.TextMessage, outputItem); errWrite != nil {
+					return
+				}
+				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(tt.terminal)); errWrite != nil {
+					return
+				}
+				<-release
+			}))
+			defer server.Close()
+			defer close(release)
+
+			exec := NewXAIWebsocketsExecutor(&config.Config{})
+			auth := &cliproxyauth.Auth{Provider: "xai", Attributes: map[string]string{"base_url": server.URL, "api_key": "xai-token"}}
+			ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+			result, errExecute := exec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
+				Model:   "grok-4.5",
+				Payload: []byte(`{"model":"grok-4.5","input":[{"type":"message","role":"user","content":"hello"}]}`),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, ResponseFormat: sdktranslator.FormatOpenAIResponse})
+			if errExecute != nil {
+				t.Fatalf("ExecuteStream() error = %v", errExecute)
+			}
+
+			streamDone := make(chan []cliproxyexecutor.StreamChunk, 1)
+			go func() {
+				var chunks []cliproxyexecutor.StreamChunk
+				for chunk := range result.Chunks {
+					chunks = append(chunks, chunk)
+				}
+				streamDone <- chunks
+			}()
+			var chunks []cliproxyexecutor.StreamChunk
+			select {
+			case chunks = <-streamDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("stream remained open after response.%s", tt.name)
+			}
+			if len(chunks) != 2 {
+				t.Fatalf("stream chunks = %d, want output item and terminal", len(chunks))
+			}
+			terminal := chunks[1]
+			if got := ojson.GetBytes(terminal.Payload, "type").String(); got != "response."+tt.name {
+				t.Fatalf("terminal type = %q, want response.%s: %s", got, tt.name, terminal.Payload)
+			}
+			if tt.wantStatus == 0 {
+				if terminal.Err != nil || terminal.ResultErr != nil {
+					t.Fatalf("incomplete terminal errors = err:%v result_err:%v", terminal.Err, terminal.ResultErr)
+				}
+				if got := ojson.GetBytes(terminal.Payload, "response.output.#").Int(); got != 1 {
+					t.Fatalf("incomplete output len = %d, want 1: %s", got, terminal.Payload)
+				}
+				return
+			}
+			if terminal.ResultErr == nil || statusCodeFromTestError(t, terminal.ResultErr) != tt.wantStatus {
+				t.Fatalf("failed terminal result error = %T %v, want status %d", terminal.ResultErr, terminal.ResultErr, tt.wantStatus)
+			}
+		})
 	}
 }
 
@@ -270,6 +411,7 @@ func TestXAIWebsocketsExecuteStreamMapsMessageTooBigClose(t *testing.T) {
 }
 
 func TestXAIWebsocketsExecuteStreamSendsResponseCreateWithPreviousResponseID(t *testing.T) {
+	const sessionID = "execution-session-1"
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	capturedPayload := make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -279,8 +421,8 @@ func TestXAIWebsocketsExecuteStreamSendsResponseCreateWithPreviousResponseID(t *
 		if got := r.Header.Get("Authorization"); got != "Bearer xai-token" {
 			t.Errorf("Authorization = %q, want Bearer xai-token", got)
 		}
-		if got := r.Header.Get("x-grok-conv-id"); got != "execution-session-1" {
-			t.Errorf("x-grok-conv-id = %q, want execution-session-1", got)
+		if got := r.Header.Get("x-grok-conv-id"); got != sessionID {
+			t.Errorf("x-grok-conv-id = %q, want %q", got, sessionID)
 		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -303,6 +445,7 @@ func TestXAIWebsocketsExecuteStreamSendsResponseCreateWithPreviousResponseID(t *
 	defer server.Close()
 
 	exec := NewXAIWebsocketsExecutor(&config.Config{})
+	defer exec.CloseExecutionSession(sessionID)
 	auth := &cliproxyauth.Auth{
 		ID:       "xai-auth",
 		Provider: "xai",
@@ -320,11 +463,11 @@ func TestXAIWebsocketsExecuteStreamSendsResponseCreateWithPreviousResponseID(t *
 		SourceFormat:   sdktranslator.FormatOpenAIResponse,
 		ResponseFormat: sdktranslator.FormatOpenAIResponse,
 		Metadata: map[string]any{
-			cliproxyexecutor.ExecutionSessionMetadataKey: "execution-session-1",
+			cliproxyexecutor.ExecutionSessionMetadataKey: sessionID,
 		},
 	}
 	ctx := cliproxyexecutor.WithUpstreamAttemptTracker(
-		cliproxyexecutor.WithDownstreamWebsocket(context.Background()),
+		cliproxyexecutor.WithDownstreamWebsocket(t.Context()),
 	)
 
 	result, err := exec.ExecuteStream(ctx, auth, req, opts)
@@ -349,8 +492,8 @@ func TestXAIWebsocketsExecuteStreamSendsResponseCreateWithPreviousResponseID(t *
 		if ojson.GetBytes(payload, "instructions").Exists() {
 			t.Fatalf("instructions must be omitted when previous_response_id is set: %s", payload)
 		}
-		if got := ojson.GetBytes(payload, "prompt_cache_key").String(); got != "execution-session-1" {
-			t.Fatalf("prompt_cache_key = %q, want execution-session-1; payload=%s", got, payload)
+		if got := ojson.GetBytes(payload, "prompt_cache_key").String(); got != sessionID {
+			t.Fatalf("prompt_cache_key = %q, want %q; payload=%s", got, sessionID, payload)
 		}
 		if got := ojson.GetBytes(payload, "store").Bool(); !got {
 			t.Fatalf("store = false, want true; payload=%s", payload)
@@ -2187,44 +2330,25 @@ func TestXAIWebsocketsCompactionTriggerFreshSessionFallback(t *testing.T) {
 }
 
 func TestConfigureXAIWebsocketConnResetsTerminalErrorOnReplacement(t *testing.T) {
-	oldConn := &websocket.Conn{}
-	newConn := &websocket.Conn{}
+	oldConn, newConn := &websocket.Conn{}, &websocket.Conn{}
 	sess := &codexWebsocketSession{conn: oldConn}
+	configureXAIWebsocketConn(sess, oldConn)
 	oldErr := errors.New("old connection terminated")
-	if !sess.markTerminalError(oldConn, oldErr) {
-		t.Fatal("old connection terminal error was not recorded")
-	}
+	sess.closeActiveReadForConn(oldConn, oldErr)
 
-	sess.connMu.Lock()
 	sess.conn = newConn
-	sess.connMu.Unlock()
 	configureXAIWebsocketConn(sess, newConn)
-
-	sess.activeMu.Lock()
-	terminalConn, terminalErr := sess.terminalConn, sess.terminalErr
-	sess.activeMu.Unlock()
-	if terminalErr != nil {
-		t.Fatalf("terminal error after configuring replacement = %v, want nil", terminalErr)
+	sess.closeActiveReadForConn(oldConn, oldErr)
+	readCh := sess.activate(newConn)
+	if ch, _ := sess.activeForConn(newConn); ch != readCh {
+		t.Fatal("replacement connection inherited a stale error")
 	}
-	if terminalConn != newConn {
-		t.Fatal("terminal state still references the old connection after replacement")
-	}
-	if sess.markTerminalError(oldConn, oldErr) {
-		t.Fatal("old connection overwrote the replacement terminal state")
-	}
+	sess.clearActive(newConn, readCh)
 
 	newErr := errors.New("replacement connection terminated")
-	if !sess.markTerminalError(newConn, newErr) {
-		t.Fatal("replacement connection terminal error was not recorded")
-	}
-	readCh := sess.activate(newConn)
-	select {
-	case event, ok := <-readCh:
-		if !ok || event.conn != newConn || !errors.Is(event.err, newErr) {
-			t.Fatalf("replacement terminal event = %#v, want replacement connection error", event)
-		}
-	default:
-		t.Fatal("replacement connection terminal error was not replayed")
+	sess.closeActiveReadForConn(newConn, newErr)
+	if _, err := sess.readPayload(t.Context(), newConn, sess.activate(newConn)); !errors.Is(err, newErr) {
+		t.Fatalf("replacement read error = %v, want %v", err, newErr)
 	}
 }
 

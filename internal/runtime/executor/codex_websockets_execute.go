@@ -1,9 +1,7 @@
 package executor
 
 import (
-	"bytes"
 	"context"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -12,6 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -80,16 +79,17 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		return resp, err
 	}
 
-	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
-	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, req, opts, auth))
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 	_ = doc.Delete("prompt_cache_retention")
 	_ = doc.Delete("safety_identifier")
-	ensureWebSearchToolForHistoryDoc(doc, opts.Headers)
+	responsesLite := normalizeCodexResponsesLiteRequestDoc(doc, opts.Headers)
+	ensureWebSearchToolForHistoryDoc(doc, responsesLite)
 	if !useSIWC {
-		normalizeCodexInstructionsDoc(doc, nativeRequest)
+		if !responsesLite {
+			normalizeCodexInstructionsDoc(doc, nativeRequest)
+		}
 		if helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
 			checkModel := req.Model
 			if strings.TrimSpace(checkModel) == "" {
@@ -101,7 +101,6 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 			}
 		}
 	}
-	normalizeCodexWebsocketParallelToolCallsDoc(doc, opts.Headers)
 	helps.NormalizeCodexToolSchemasDoc(doc)
 	multiAgentV2Conflict := helps.HasCodexMultiAgentV2NamespaceConflictDoc(doc)
 	optimizeMultiAgentV2 := helps.OptimizeCodexMultiAgentV2RequestForAuthDoc(doc, ctx, opts.Headers, e.cfg, auth, isCompat)
@@ -117,20 +116,20 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		return resp, err
 	}
 
-	wsHeaders, _, errPromptCache := applyCodexPromptCacheHeadersWithContextDoc(ctx, from, req, doc, opts.Headers)
+	wsHeaders, errPromptCache := applyCodexPromptCacheHeadersWithContextDoc(ctx, from, req, doc, opts.Headers)
 	if errPromptCache != nil {
 		return resp, errPromptCache
 	}
 	helps.SanitizeCodexInputItemIDsDoc(doc)
 	if useSIWC {
-		applyCodexSIWCWebsocketBodyRulesDoc(doc, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
+		applyCodexSIWCWebsocketBodyRulesDoc(doc, req)
 	}
 	executionSessionID := executionSessionIDFromOptions(opts)
 	var sess *codexWebsocketSession
-	isEphemeralSession := false
+	isEphemeralSession := executionSessionID == ""
 	sessionLocked := false
 	unlockSession := func() {
-		if sess != nil && sessionLocked {
+		if sessionLocked {
 			sess.reqMu.Unlock()
 			sessionLocked = false
 		}
@@ -141,7 +140,6 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		sessionLocked = true
 		defer unlockSession()
 	} else {
-		isEphemeralSession = true
 		sess = newEphemeralCodexWebsocketSession()
 	}
 
@@ -164,7 +162,8 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	reporter.SetCodexWebsocketMetadata(body)
 	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, nativeRequest, opts.Headers)
 	applyCodexRoutingHint(ctx, wsHeaders, auth, upstreamModel, body, opts.Headers)
-	applyModelHeaderOverrides(wsHeaders, upstreamModel)
+	clientHeaders := util.ResolveClientHeaders((&http.Request{}).WithContext(ctx), opts.Headers)
+	finalizeCodexWebsocketHeaders(ctx, wsHeaders, auth, useSIWC, body, upstreamModel, clientHeaders)
 	if errValidate := helps.ValidateCodexHostedImageGenerationDoc(doc, wsHeaders, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
 		return resp, errValidate
 	}
@@ -177,6 +176,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	}
 
 	wsReqBody := frameCodexWebsocketRequestBody(body)
+	hasPreviousResponse := codexWebsocketRequestNeedsTranscriptReplayOnReset(wsReqBody)
 	wsReqLog := helps.UpstreamRequestLog{
 		URL:       wsURL,
 		Method:    "WEBSOCKET",
@@ -193,24 +193,28 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	var conn *websocket.Conn
 	var closer *websocketConnectionCloser
 	var respHS *http.Response
+	var upstreamCreated bool
 	var errDial error
 	dialCtx := ctx
-	if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) || sessionInstructions.ConnectionBound() {
+	downstreamWebsocket := cliproxyexecutor.DownstreamWebsocket(ctx)
+	transportDropMode := wsDropNotifyDownstream
+	if downstreamWebsocket {
+		transportDropMode = wsDropQuiet
+	}
+	requiresConnection := cliproxyexecutor.RequiredUpstreamWebsocket(ctx) || sessionInstructions.ConnectionBound()
+	if requiresConnection {
 		conn, closer = existingWebsocketSessionConn(sess, authID, wsURL, executionProxyURL(ctx, sess.effectiveConfig(authID, e.cfg), auth), useSIWC)
 		if conn == nil {
-			if errConn := sessionInstructions.OnConnection(nil); errConn != nil {
-				return resp, errConn
-			}
-			return resp, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
+			return resp, codexMissingRequiredWebsocketError(sessionInstructions)
 		}
 	} else {
 		dialCtx = cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
-		conn, closer, respHS, errDial = e.ensureUpstreamConnWithSIWC(dialCtx, auth, sess, authID, wsURL, wsHeaders, useSIWC)
+		conn, closer, respHS, upstreamCreated, errDial = e.ensureUpstreamConn(dialCtx, auth, sess, authID, wsURL, wsHeaders, useSIWC)
 	}
 	if errDial != nil {
 		bodyErr := recordWebsocketDialFailure(ctx, e.cfg, wsReqLog, respHS, errDial)
 		if respHS != nil && respHS.StatusCode == http.StatusUpgradeRequired {
-			if opts.ExecutionLifecycle == nil && !cliproxyexecutor.DownstreamWebsocket(ctx) {
+			if opts.ExecutionLifecycle == nil && !downstreamWebsocket {
 				return e.CodexExecutor.Execute(ctx, auth, req, opts)
 			}
 			if cliproxyexecutor.UpstreamAttempted(dialCtx) {
@@ -229,30 +233,30 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	if errConn := sessionInstructions.OnConnection(conn); errConn != nil {
 		return resp, errConn
 	}
-	if errBind := sess.bindExecutionLifecycle(opts, conn, closer, req.Model); errBind != nil {
-		unlockSession()
-		closeWebsocketAfterBindFailure(sess, conn, closer)
+	if errBind := sess.bindExecutionLifecycle(opts.ExecutionLifecycle, conn, closer); errBind != nil {
 		return resp, errBind
 	}
 	recordAPIWebsocketHandshake(ctx, e.cfg, respHS)
 	reporter.StartResponseTTFT()
+	if executionSessionID != "" && downstreamWebsocket && upstreamCreated && hasPreviousResponse {
+		errReplay := &cliproxyexecutor.WebsocketTranscriptReplayError{Reason: "upstream_recreated"}
+		helps.RecordAPIWebsocketError(ctx, e.cfg, "replay_required", errReplay)
+		return resp, errReplay
+	}
 	if isEphemeralSession {
 		defer func() {
 			reason := "completed"
 			if err != nil {
 				reason = "error"
 			}
-			closeCodexWebsocketSession(sess, reason)
+			sess.close("codex", reason)
 		}()
 	}
 
-	var readCh chan codexWebsocketRead
-	if sess != nil {
-		readCh = sess.activate(conn)
-		defer func() {
-			sess.clearActive(conn, readCh)
-		}()
-	}
+	readCh := sess.activateCodex(conn)
+	defer func() {
+		sess.clearActive(conn, readCh)
+	}()
 	restoreMultiAgentV2 := !multiAgentV2Conflict && (optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
 
 	effortUpdate := sess.inheritEffort(reporter, body)
@@ -260,81 +264,56 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
 	if errSend := writeCodexWebsocketMessage(sess, conn, wsReqBody); errSend != nil {
 		errSend = mapCodexWebsocketWriteError(sess, conn, errSend)
-		if sess != nil && !isEphemeralSession {
-			if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
-				e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "send_error", errSend)
-				if !shouldRetryCodexWebsocketSend(errSend) {
-					helps.RecordAPIWebsocketError(ctx, e.cfg, "send", errSend)
-					return resp, errSend
-				}
-				return resp, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
-			}
-			e.invalidateUpstreamConn(sess, conn, "send_error", errSend)
-			helps.RecordAPIWebsocketError(ctx, e.cfg, "send", errSend)
-			if !shouldRetryCodexWebsocketSend(errSend) {
-				return resp, errSend
-			}
-
-			if errConn := sessionInstructions.OnConnection(nil); errConn != nil {
-				return resp, errConn
-			}
-
-			// Retry once with a fresh websocket connection. This is mainly to handle
-			// upstream closing the socket between sequential requests within the same
-			// execution session.
-			connRetry, closerRetry, respHSRetry, errDialRetry := e.ensureUpstreamConnWithSIWC(ctx, auth, sess, authID, wsURL, wsHeaders, useSIWC)
-			if errDialRetry == nil && connRetry != nil {
-				previousConn, previousReadCh := conn, readCh
-				conn = connRetry
-				closer = closerRetry
-				reporter.SetCodexWebsocketMetadata(body)
-				effortUpdate = sess.inheritEffort(reporter, body)
-				if errBind := sess.bindExecutionLifecycle(opts, conn, closer, req.Model); errBind != nil {
-					clearRetryActiveState(sess, previousConn, previousReadCh)
-					unlockSession()
-					closeWebsocketAfterBindFailure(sess, conn, closer)
-					return resp, errBind
-				}
-				readCh = sess.activate(conn)
-				restoreMultiAgentV2 = !multiAgentV2Conflict && (optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
-				wsReqBodyRetry := frameCodexWebsocketRequestBody(body)
-				helps.RecordAPIWebsocketRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-					URL:       wsURL,
-					Method:    "WEBSOCKET",
-					Headers:   wsHeaders.Clone(),
-					Body:      sessionInstructions.LogBody(wsReqBodyRetry),
-					Provider:  e.Identifier(),
-					AuthID:    authID,
-					AuthLabel: authLabel,
-					AuthType:  authType,
-					AuthValue: authValue,
-				})
-				recordAPIWebsocketHandshake(ctx, e.cfg, respHSRetry)
-				reporter.StartResponseTTFT()
-				sessionReceipt = sess.sessionInstructions.Sent(conn, sessionInstructions)
-				cliproxyexecutor.MarkUpstreamAttempt(ctx)
-				if errSendRetry := writeCodexWebsocketMessage(sess, conn, wsReqBodyRetry); errSendRetry == nil {
-					wsReqBody = wsReqBodyRetry
-				} else {
-					errSendRetry = mapCodexWebsocketWriteError(sess, connRetry, errSendRetry)
-					e.invalidateUpstreamConn(sess, connRetry, "send_error", errSendRetry)
-					helps.RecordAPIWebsocketError(ctx, e.cfg, "send_retry", errSendRetry)
-					return resp, errSendRetry
-				}
-			} else {
-				_ = recordWebsocketDialRetryFailure(ctx, e.cfg, wsReqLog, respHSRetry, errDialRetry)
-				return resp, errDialRetry
-			}
-		} else {
-			if sess != nil {
-				e.invalidateUpstreamConn(sess, conn, "send_error", errSend)
-				sess.clearActive(conn, readCh)
-				if isEphemeralSession {
-					closeCodexWebsocketSession(sess, "send_error")
-				}
-			}
-			helps.RecordAPIWebsocketError(ctx, e.cfg, "send", errSend)
+		helps.RecordAPIWebsocketError(ctx, e.cfg, "send", errSend)
+		if isEphemeralSession {
+			sess.dropUpstreamConn(e.Identifier(), conn, "send_error", errSend, wsDropNotifyDownstream)
 			return resp, errSend
+		}
+		if !shouldRetryCodexWebsocketSend(errSend) {
+			mode := wsDropNotifyDownstream
+			if requiresConnection {
+				mode = wsDropQuiet
+			}
+			sess.dropUpstreamConn(e.Identifier(), conn, "send_error", errSend, mode)
+			return resp, errSend
+		}
+		sess.dropUpstreamConn(e.Identifier(), conn, "send_error", errSend, wsDropForRecovery)
+		if requiresConnection {
+			return resp, codexMissingRequiredWebsocketError(sessionInstructions)
+		}
+		sess.clearActive(conn, readCh)
+		if hasPreviousResponse {
+			errReplay := &cliproxyexecutor.WebsocketTranscriptReplayError{Reason: "send_error", Cause: errSend}
+			helps.RecordAPIWebsocketError(ctx, e.cfg, "replay_required", errReplay)
+			return resp, errReplay
+		}
+
+		// Retry a standalone request once on a fresh connection.
+		connRetry, closerRetry, respHSRetry, _, errDialRetry := e.ensureUpstreamConn(ctx, auth, sess, authID, wsURL, wsHeaders, useSIWC)
+		if errDialRetry != nil {
+			bodyErrRetry := recordWebsocketDialRetryFailure(ctx, e.cfg, wsReqLog, respHSRetry, errDialRetry)
+			if respHSRetry != nil && respHSRetry.StatusCode > 0 {
+				errDialRetry = newCodexStatusErrWithHeadersAndCooling(respHSRetry.StatusCode, respHSRetry.Header, bodyErrRetry, e.modelLevelCooling())
+			}
+			return resp, errDialRetry
+		}
+		conn = connRetry
+		closer = closerRetry
+		if errBind := sess.bindExecutionLifecycle(opts.ExecutionLifecycle, conn, closer); errBind != nil {
+			return resp, errBind
+		}
+		readCh = sess.activateCodex(conn)
+		restoreMultiAgentV2 = !multiAgentV2Conflict && (optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
+		helps.RecordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
+		recordAPIWebsocketHandshake(ctx, e.cfg, respHSRetry)
+		reporter.StartResponseTTFT()
+		sessionReceipt = sess.sessionInstructions.Sent(conn, sessionInstructions)
+		cliproxyexecutor.MarkUpstreamAttempt(ctx)
+		if errSendRetry := writeCodexWebsocketMessage(sess, conn, wsReqBody); errSendRetry != nil {
+			errSendRetry = mapCodexWebsocketWriteError(sess, conn, errSendRetry)
+			sess.dropUpstreamConn(e.Identifier(), conn, "send_error", errSendRetry, transportDropMode)
+			helps.RecordAPIWebsocketError(ctx, e.cfg, "send_retry", errSendRetry)
+			return resp, errSendRetry
 		}
 	}
 
@@ -342,32 +321,15 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		sess.setMultiAgentV2Optimized(conn, optimizeMultiAgentV2 && !multiAgentV2Conflict)
 	}
 
+	replayableRead := downstreamWebsocket || hasPreviousResponse
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
 	sawOutputDelta := false
 	for {
-		if ctx != nil && ctx.Err() != nil {
-			return resp, ctx.Err()
-		}
-		msgType, payload, errRead := readCodexWebsocketMessage(ctx, sess, conn, readCh)
+		payload, errRead := e.readTurnPayload(ctx, sess, conn, readCh, replayableRead, &sessionInstructions)
 		if errRead != nil {
-			mappedErr := mapCodexWebsocketReadError(errRead)
-			helps.RecordAPIWebsocketError(ctx, e.cfg, "read", mappedErr)
-			return resp, mappedErr
+			return resp, errRead
 		}
-		if msgType != websocket.TextMessage {
-			if msgType == websocket.BinaryMessage {
-				err = fmt.Errorf("codex websockets executor: unexpected binary message")
-				if sess != nil {
-					e.invalidateUpstreamConn(sess, conn, "unexpected_binary", err)
-				}
-				helps.RecordAPIWebsocketError(ctx, e.cfg, "unexpected_binary", err)
-				return resp, err
-			}
-			continue
-		}
-
-		payload = bytes.TrimSpace(payload)
 		if len(payload) == 0 {
 			continue
 		}
@@ -376,42 +338,29 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 		payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
 
-		if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling()); ok {
-			if sess != nil {
-				e.invalidateUpstreamConn(sess, conn, "upstream_error", wsErr)
-			}
-			if errClearReplay := clearCodexReasoningReplayOnWebsocketError(ctx, replayScope, payload); errClearReplay != nil {
+		if failure, ok := parseCodexWebsocketTerminalFailure(payload, e.modelLevelCooling()); ok {
+			turnErr, reason, mode := failure.resolveTurn(ctx, payload, wsDropNotifyDownstream)
+			sess.dropUpstreamConn(e.Identifier(), conn, reason, turnErr, mode)
+			unlockSession()
+			if errClearReplay := failure.clearInvalidReasoningReplay(ctx, replayScope); errClearReplay != nil {
 				return resp, errClearReplay
 			}
-			helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", wsErr)
-			return resp, wsErr
-		}
-		if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(payload, e.modelLevelCooling()); ok {
-			if sess != nil {
-				unlockSession()
-				e.invalidateUpstreamConn(sess, conn, "terminal_failure", streamErr)
-			}
-			if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, streamErr.StatusCode(), terminalBody); errClearReplay != nil {
-				return resp, errClearReplay
-			}
-			return resp, streamErr
+			helps.RecordAPIWebsocketError(ctx, e.cfg, failure.reason, turnErr)
+			reporter.PublishFailure(ctx, turnErr)
+			return resp, turnErr
 		}
 
 		sessionReceipt.Observe(payload)
 		payload = normalizeCodexWebsocketCompletion(payload)
 		eventType := ojson.GetBytesNoCopy(payload, "type").String()
-		if helps.HasMeaningfulCodexOutputDelta(payload) {
-			sawOutputDelta = true
-		}
+		sawOutputDelta = sawOutputDelta || helps.HasMeaningfulCodexOutputDelta(payload)
 		switch eventType {
 		case "response.output_item.done":
 			collectCodexOutputItemDone(payload, outputItemsByIndex, &outputItemsFallback)
 		case "response.completed", "response.done", "response.incomplete":
-			if helps.IsCodexTerminalEmptyIncomplete(payload, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
-				if sess != nil {
-					e.invalidateUpstreamConn(sess, conn, "terminal_empty_incomplete", nil)
-					unlockSession()
-				}
+			if helps.IsCodexEmptyStreamFailure(responseFormat, payload, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
+				sess.dropUpstreamConn(e.Identifier(), conn, "terminal_empty_incomplete", nil, transportDropMode)
+				unlockSession()
 				streamErr := newCodexEmptyIncompleteStreamError()
 				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 				reporter.PublishFailure(ctx, streamErr)

@@ -1255,7 +1255,7 @@ func keepPreferredCandidateError(current, next error) error {
 
 func isRequestTerminatedError(err error) bool {
 	var terminated *cliproxyexecutor.RequestTerminatedError
-	return (errors.As(err, &terminated) && terminated != nil) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err)
+	return errors.As(err, &terminated) && terminated != nil
 }
 
 // requestRouteError translates account-scoped route failures into the normal
@@ -2797,7 +2797,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 			}
 		}
-		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
+		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, ctx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
 		if errStream != nil {
 			errStream = markAttemptProvider(errStream, provider)
 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
@@ -2829,6 +2829,13 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				continue
 			}
 			syncPreferredUpstreamError(&upstreamErr, errStream)
+			if selection != nil && cliproxyexecutor.DownstreamWebsocket(ctx) && selection.Retained() && isRequestScopedError(errStream) {
+				releaseAttempt()
+				if !m.retainHomeWebsocketSelection(ctx, opts, routeModel, selection) {
+					selection.End("request_replay_retain_failed")
+				}
+				return nil, errStream
+			}
 			if isTerminalRequestStopErrorForProvider(provider, errStream) || isTOSViolationErrorForProvider(provider, errStream) || (!IsRequestScopedContinueError(errStream) && ((!isCredentialScopedError(errStream) && isRequestInvalidError(errStream)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errStream))) {
 				// Only redispatch needs a release acknowledgement. Preserve the final
 				// response even when Home cannot acknowledge the released admission.

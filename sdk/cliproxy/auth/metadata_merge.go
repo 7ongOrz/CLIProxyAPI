@@ -105,7 +105,8 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	}
 
 	// 1. Refresh Lifecycle Timestamps
-	applyPreservedRejectedTokens(current, merged, true)
+	activeRefreshed := activeCredentialRefreshed(current, merged)
+	applyPreservedRejectedTokens(current, merged, activeRefreshed)
 	if !updated.LastRefreshedAt.IsZero() {
 		merged.LastRefreshedAt = updated.LastRefreshedAt
 	}
@@ -176,8 +177,8 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
 			preserveTOSViolationMetadata(current, merged)
-		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(now)) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
-			// Successful refresh clears previous auth error and restores active
+		} else if activeRefreshed && (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(now)) && !authMatchesTokenPartition(merged, merged.RejectedAccessToken) {
+			// Successful refresh of the active credential clears previous auth error and restores active.
 			clearTOSViolationMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false

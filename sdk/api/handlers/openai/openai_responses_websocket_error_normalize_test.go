@@ -219,7 +219,7 @@ func TestWriteResponsesWebsocketTerminalErrorNormalizesGoogle429Frame(t *testing
 					StatusCode: http.StatusTooManyRequests,
 					Error:      errors.New(googleBody),
 				}
-				_, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, nil, errMsg, tc.payload)
+				_, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, nil, errMsg, tc.payload, false)
 				if !wrote {
 					serverDone <- errors.New("expected terminal error frame to be written")
 					return

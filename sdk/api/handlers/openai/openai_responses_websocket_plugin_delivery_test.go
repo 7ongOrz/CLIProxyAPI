@@ -384,11 +384,12 @@ func TestForwardResponsesWebsocketPostCompletedDisconnectCancelsWithNil(t *testi
 
 			done := make(chan error, 1)
 			go func() {
-				_, _, _, _, errFwd := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+				_, _, _, errFwd := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 					c,
 					newResponsesWebsocketWriter(serverConn),
 					cancelFn,
 					dataCh,
+					nil,
 					nil,
 					nil,
 					"sess-post-completed",
@@ -415,7 +416,12 @@ func TestForwardResponsesWebsocketPostCompletedDisconnectCancelsWithNil(t *testi
 
 			select {
 			case errFwd := <-done:
-				if !errors.Is(errFwd, closeErr) {
+				// The fork finishes the turn as soon as the completion reaches the client.
+				if tc.sendCompleted {
+					if errFwd != nil {
+						t.Fatalf("completed forward error = %v, want nil", errFwd)
+					}
+				} else if !errors.Is(errFwd, closeErr) {
 					t.Fatalf("errFwd = %v, want %v", errFwd, closeErr)
 				}
 			case <-time.After(3 * time.Second):
@@ -568,17 +574,15 @@ func TestResponsesWebsocketWriteErrorAfterTerminalChunkReportsFailure(t *testing
 	}
 
 	dataChan, _, errChan := h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), "agy/gemini-4-neon", []byte("{\"model\":\"agy/gemini-4-neon\",\"stream\":true}"), "")
-	_, _, _, _, errFwd := h.forwardResponsesWebsocket(
+	_, _, _, errFwd := h.forwardResponsesWebsocket(
 		c,
 		newResponsesWebsocketWriter(serverConn),
 		cliCancel,
 		dataChan,
 		errChan,
 		nil,
+		nil,
 		"sess-write-err",
-		responsesWebsocketForwardOptions{
-			canComplete: func() bool { return usage.StreamDeliverySupported(cliCtx) },
-		},
 	)
 	cliCancel(nil)
 	if errFwd == nil {
@@ -751,12 +755,13 @@ func TestForwardResponsesWebsocketClosedDataWithCanceledContextPreservesClientCa
 			}
 		}
 
-		_, _, _, errMsg, errFwd := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+		_, errMsg, _, errFwd := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 			c,
 			nil,
 			cancelFn,
 			dataCh,
 			errCh,
+			nil,
 			nil,
 			"sess-closed-data-race",
 			responsesWebsocketForwardOptions{
@@ -799,7 +804,6 @@ func TestReadResponsesWebsocketInputServerCloseDoesNotMarkClientDisconnected(t *
 	socketCtx, cancelSocket := context.WithCancelCause(context.Background())
 	defer cancelSocket(nil)
 	writer := newResponsesWebsocketWriter(serverConn)
-	var epoch atomic.Uint64
 	var clientDisconnected atomic.Bool
 
 	_, inputDone := readResponsesWebsocketInput(
@@ -810,7 +814,6 @@ func TestReadResponsesWebsocketInputServerCloseDoesNotMarkClientDisconnected(t *
 		newResponsesLocalInterrupt(),
 		writer,
 		nil,
-		&epoch,
 		&clientDisconnected,
 	)
 

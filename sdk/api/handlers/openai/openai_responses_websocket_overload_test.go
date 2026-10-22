@@ -1033,7 +1033,12 @@ func TestResponsesWebsocketMidStreamOverloadSuppressesRetryAfterWithHealthyAlter
 			return
 		}
 		_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp-8789-mid-1","status":"in_progress","output":[]}}`))
-		_ = c.WriteMessage(websocket.TextMessage, []byte(issue8663OverloadWSFrame))
+		errorDoc := ojson.NewDocString(issue8663OverloadWSFrame)
+		_ = errorDoc.Set("event_id", "evt-current-turn")
+		_ = errorDoc.Set("error.param", "input")
+		_ = errorDoc.Set("error.headers.Retry-After", "347")
+		_ = errorDoc.Set("headers.x-request-id", "req-current-turn")
+		_ = c.WriteMessage(websocket.TextMessage, errorDoc.Bytes())
 	}))
 	t.Cleanup(upstream.Close)
 
@@ -1125,6 +1130,14 @@ func TestResponsesWebsocketMidStreamOverloadSuppressesRetryAfterWithHealthyAlter
 	if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
 		t.Fatalf("errFrame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
 	}
+	if ojson.GetBytesNoCopy(errFrame, "event_id").String() != "evt-current-turn" ||
+		ojson.GetBytesNoCopy(errFrame, "error.param").String() != "input" ||
+		ojson.GetBytesNoCopy(errFrame, "headers.x-request-id").String() != "req-current-turn" {
+		t.Fatalf("upstream frame fields changed: %s", errFrame)
+	}
+	if ojson.GetBytesNoCopy(errFrame, "error.headers.Retry-After").Exists() {
+		t.Fatalf("nested retry hint survived pool reconciliation: %s", errFrame)
+	}
 	if got := extractRetryAfterHeader(errFrame); got != "" {
 		t.Fatalf("single-credential Retry-After leaked despite healthy alternative: %q; frame=%s", got, errFrame)
 	}
@@ -1144,6 +1157,7 @@ type issue8789PinnedRaceExecutor struct {
 	websocketUpstreamDisconnectExecutor
 	turn         atomic.Int32
 	turn2Created chan struct{}
+	turn2Payload []byte
 	streamErrCh  <-chan error
 }
 
@@ -1163,7 +1177,7 @@ func (e *issue8789PinnedRaceExecutor) ExecuteStream(_ context.Context, _ *coreau
 	go func() {
 		defer close(chunks)
 		chunks <- coreexecutor.StreamChunk{
-			Payload: []byte(`{"type":"response.created","response":{"id":"resp-8789-pin-2","status":"in_progress","output":[]}}`),
+			Payload: e.turn2Payload,
 		}
 		if e.turn2Created != nil {
 			close(e.turn2Created)
@@ -1175,134 +1189,163 @@ func (e *issue8789PinnedRaceExecutor) ExecuteStream(_ context.Context, _ *coreau
 	return &coreexecutor.StreamResult{Chunks: chunks}, nil
 }
 
-func TestResponsesWebsocketPinnedContinuationMidStreamOverloadReplays1012InsteadOfDisconnect502(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	streamErrCh := make(chan error, 1)
-	subscribedCh := make(chan string, 1)
-	turn2Created := make(chan struct{})
-	exec := &issue8789PinnedRaceExecutor{
-		websocketUpstreamDisconnectExecutor: websocketUpstreamDisconnectExecutor{
-			provider:   "codex",
-			subscribed: subscribedCh,
-		},
-		turn2Created: turn2Created,
-		streamErrCh:  streamErrCh,
-	}
-
-	cfg := &config.Config{
-		RequestRetry:        0,
-		MaxRetryCredentials: 2,
-	}
-	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
-	manager.SetConfig(cfg)
-	manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
-	manager.RegisterExecutor(exec)
-
-	modelName := "codex-issue8789-pinned-race"
-	for _, spec := range []struct {
-		id  string
-		key string
+func TestResponsesWebsocketPinnedContinuationOverloadRespectsOutputBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		payload       string
+		outputStarted bool
 	}{
-		{id: "auth-8789-pin-a", key: "key-a"},
-		{id: "auth-8789-pin-b", key: "key-b"},
+		{name: "before_output", payload: `{"type":"response.metadata","headers":{"x-codex-turn-state":"pending"}}`},
+		{name: "after_created", payload: `{"type":"response.created","response":{"id":"resp-8789-pin-2","status":"in_progress","output":[]}}`, outputStarted: true},
 	} {
-		if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
-			ID:       spec.id,
-			Provider: "codex",
-			Status:   coreauth.StatusActive,
-			Attributes: map[string]string{
-				"api_key":    spec.key,
-				"websockets": "true",
-			},
-		}); errRegister != nil {
-			t.Fatal(errRegister)
-		}
-		registry.GetGlobalRegistry().RegisterClient(spec.id, "codex", []*registry.ModelInfo{{ID: modelName}})
-		authID := spec.id
-		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
-	}
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
 
-	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
-	h := NewOpenAIResponsesAPIHandler(base)
-	router := gin.New()
-	router.GET("/v1/responses", h.ResponsesWebsocket)
-	downstream := httptest.NewServer(router)
-	t.Cleanup(downstream.Close)
-	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
-
-	conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
-	if resp != nil && resp.Body != nil {
-		defer func() {
-			if errClose := resp.Body.Close(); errClose != nil {
-				t.Logf("close handshake response body: %v", errClose)
+			streamErrCh := make(chan error, 1)
+			subscribedCh := make(chan string, 1)
+			turn2Created := make(chan struct{})
+			exec := &issue8789PinnedRaceExecutor{
+				websocketUpstreamDisconnectExecutor: websocketUpstreamDisconnectExecutor{
+					provider:   "codex",
+					subscribed: subscribedCh,
+				},
+				turn2Created: turn2Created,
+				turn2Payload: []byte(tc.payload),
+				streamErrCh:  streamErrCh,
 			}
-		}()
-	}
-	if errDial != nil {
-		t.Fatalf("dial downstream websocket: %v", errDial)
-	}
-	defer func() {
-		if errClose := conn.Close(); errClose != nil {
-			t.Logf("close downstream websocket: %v", errClose)
-		}
-	}()
 
-	var sessionID string
-	select {
-	case sessionID = <-subscribedCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for upstream disconnect subscription")
-	}
+			cfg := &config.Config{
+				RequestRetry:        0,
+				MaxRetryCredentials: 2,
+			}
+			manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+			manager.SetConfig(cfg)
+			manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
+			manager.RegisterExecutor(exec)
 
-	// Turn 1 completes on auth-8789-pin-a and pins the websocket session.
-	req1 := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":"turn 1"}]}`, modelName)
-	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req1)); errWrite != nil {
-		t.Fatalf("write turn 1: %v", errWrite)
-	}
-	for {
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		_, frame, errRead := conn.ReadMessage()
-		if errRead != nil {
-			t.Fatalf("turn 1 read error: %v", errRead)
-		}
-		if ojson.GetBytesNoCopy(frame, "type").String() == "response.completed" {
-			break
-		}
-	}
+			modelName := "codex-issue8789-pinned-race"
+			for _, spec := range []struct {
+				id  string
+				key string
+			}{
+				{id: "auth-8789-pin-a", key: "key-a"},
+				{id: "auth-8789-pin-b", key: "key-b"},
+			} {
+				if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+					ID:       spec.id,
+					Provider: "codex",
+					Status:   coreauth.StatusActive,
+					Attributes: map[string]string{
+						"api_key":    spec.key,
+						"websockets": "true",
+					},
+				}); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+				registry.GetGlobalRegistry().RegisterClient(spec.id, "codex", []*registry.ModelInfo{{ID: modelName}})
+				authID := spec.id
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+			}
 
-	// Turn 2 continues on the pinned credential and emits response.created before 502 overload.
-	req2 := fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-8789-pin-1","input":[{"type":"message","id":"msg-2","role":"user","content":"turn 2"}]}`, modelName)
-	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req2)); errWrite != nil {
-		t.Fatalf("write turn 2: %v", errWrite)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, createdFrame, errCreated := conn.ReadMessage()
-	if errCreated != nil {
-		t.Fatalf("turn 2 response.created read error: %v", errCreated)
-	}
-	if got := ojson.GetBytesNoCopy(createdFrame, "type").String(); got != "response.created" {
-		t.Fatalf("turn 2 first frame = %q, want response.created", got)
-	}
+			base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+			h := NewOpenAIResponsesAPIHandler(base)
+			router := gin.New()
+			router.GET("/v1/responses", h.ResponsesWebsocket)
+			downstream := httptest.NewServer(router)
+			t.Cleanup(downstream.Close)
+			wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
 
-	overloadErr := issue8663StatusError{
-		status: http.StatusBadGateway,
-		msg:    issue8663OverloadBody,
-	}
-	// Fire disconnectCh ahead of streamErrCh so the subscriber races first.
-	exec.TriggerDisconnect(sessionID, overloadErr)
-	streamErrCh <- overloadErr
+			conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+			if resp != nil && resp.Body != nil {
+				defer func() {
+					if errClose := resp.Body.Close(); errClose != nil {
+						t.Logf("close handshake response body: %v", errClose)
+					}
+				}()
+			}
+			if errDial != nil {
+				t.Fatalf("dial downstream websocket: %v", errDial)
+			}
+			defer func() {
+				if errClose := conn.Close(); errClose != nil {
+					t.Logf("close downstream websocket: %v", errClose)
+				}
+			}()
 
-	// Healthy alternative auth-8789-pin-b is available, so the handler must close with
-	// 1012 (replay on a fresh socket) instead of hijacking with 502 + Retry-After + 1013.
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, unexpectedFrame, errClose := conn.ReadMessage()
-	if errClose == nil {
-		t.Fatalf("expected 1012 replay close instead of error payload frame: %s", unexpectedFrame)
-	}
-	var closeErr *websocket.CloseError
-	if !errors.As(errClose, &closeErr) || closeErr.Code != websocket.CloseServiceRestart {
-		t.Fatalf("expected CloseServiceRestart (1012) for pinned continuation failover, got err=%v", errClose)
+			var sessionID string
+			select {
+			case sessionID = <-subscribedCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for upstream disconnect subscription")
+			}
+
+			// Turn 1 completes on auth-8789-pin-a and pins the websocket session.
+			req1 := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":"turn 1"}]}`, modelName)
+			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req1)); errWrite != nil {
+				t.Fatalf("write turn 1: %v", errWrite)
+			}
+			for {
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, frame, errRead := conn.ReadMessage()
+				if errRead != nil {
+					t.Fatalf("turn 1 read error: %v", errRead)
+				}
+				if ojson.GetBytesNoCopy(frame, "type").String() == "response.completed" {
+					break
+				}
+			}
+
+			// Turn 2 fails either before or after response output reaches the client.
+			req2 := fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-8789-pin-1","input":[{"type":"message","id":"msg-2","role":"user","content":"turn 2"}]}`, modelName)
+			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req2)); errWrite != nil {
+				t.Fatalf("write turn 2: %v", errWrite)
+			}
+			select {
+			case <-turn2Created:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the second upstream turn")
+			}
+			if tc.outputStarted {
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, createdFrame, errCreated := conn.ReadMessage()
+				if errCreated != nil {
+					t.Fatalf("turn 2 response.created read error: %v", errCreated)
+				}
+				if got := ojson.GetBytesNoCopy(createdFrame, "type").String(); got != "response.created" {
+					t.Fatalf("turn 2 first frame = %q, want response.created", got)
+				}
+			}
+
+			overloadErr := issue8663StatusError{
+				status: http.StatusBadGateway,
+				msg:    issue8663OverloadBody,
+			}
+			// Fire disconnectCh ahead of streamErrCh so the subscriber races first.
+			exec.TriggerDisconnect(sessionID, overloadErr)
+			streamErrCh <- overloadErr
+
+			wantClose := websocket.CloseServiceRestart
+			if tc.outputStarted {
+				wantClose = websocket.CloseTryAgainLater
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, frame, errRead := conn.ReadMessage()
+				if errRead != nil {
+					t.Fatalf("read terminal error: %v", errRead)
+				}
+				if ojson.GetBytesNoCopy(frame, "error.code").String() != "server_is_overloaded" {
+					t.Fatalf("terminal frame = %s, want upstream overload", frame)
+				}
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_, unexpectedFrame, errClose := conn.ReadMessage()
+			if errClose == nil {
+				t.Fatalf("expected close frame, got payload: %s", unexpectedFrame)
+			}
+			var closeErr *websocket.CloseError
+			if !errors.As(errClose, &closeErr) || closeErr.Code != wantClose {
+				t.Fatalf("close = %v, want code %d", errClose, wantClose)
+			}
+		})
 	}
 }
 
@@ -1420,7 +1463,7 @@ func TestResponsesWebsocketAllCoolingOverloadAuthUnavailableExposesOverloadAnd10
 	}
 }
 
-func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceReplays1012(t *testing.T) {
+func TestResponsesWebsocketPinnedContinuationPreOutputOverloadStreamFirstRaceReplays1012(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	streamErrCh := make(chan error, 1)
@@ -1432,6 +1475,7 @@ func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceRep
 			subscribed: subscribedCh,
 		},
 		turn2Created: turn2Created,
+		turn2Payload: []byte(`{"type":"response.metadata","headers":{"x-codex-turn-state":"pending"}}`),
 		streamErrCh:  streamErrCh,
 	}
 
@@ -1534,18 +1578,15 @@ func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceRep
 		}
 	}
 
-	// Turn 2 continues on the pinned credential and emits response.created before 502 overload.
+	// Turn 2 emits only protocol metadata before the overload; replay remains available.
 	req2 := fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-8789-pin-1","input":[{"type":"message","id":"msg-2","role":"user","content":"turn 2"}]}`, modelName)
 	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req2)); errWrite != nil {
 		t.Fatalf("write turn 2: %v", errWrite)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, createdFrame, errCreated := conn.ReadMessage()
-	if errCreated != nil {
-		t.Fatalf("turn 2 response.created read error: %v", errCreated)
-	}
-	if got := ojson.GetBytesNoCopy(createdFrame, "type").String(); got != "response.created" {
-		t.Fatalf("turn 2 first frame = %q, want response.created", got)
+	select {
+	case <-turn2Created:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the second upstream turn")
 	}
 
 	overloadErr := issue8663StatusError{

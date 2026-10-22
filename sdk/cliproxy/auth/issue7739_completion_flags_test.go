@@ -72,9 +72,10 @@ func TestIssue7739_JSONObjectCompletionFlags_ResponseCandidatesEnvelope(t *testi
 				t.Fatalf("isCompletedExecutionPayload(%s) = %v, want %v", tc.payload, gotExec, tc.wantExecOK)
 			}
 			sse := []byte("data: " + tc.payload + "\n\n")
-			streamCompleted, streamIncomplete := streamPayloadCompletionFlags(sse)
+			var tracker streamCompletionTracker
+			streamCompleted, streamIncomplete := tracker.Observe(sse)
 			if streamCompleted != tc.wantCompleted || streamIncomplete != tc.wantIncomplete {
-				t.Fatalf("streamPayloadCompletionFlags(%s) = (completed=%v, incomplete=%v), want (%v, %v)", tc.payload, streamCompleted, streamIncomplete, tc.wantCompleted, tc.wantIncomplete)
+				t.Fatalf("Observe(%s) = (completed=%v, incomplete=%v), want (%v, %v)", tc.payload, streamCompleted, streamIncomplete, tc.wantCompleted, tc.wantIncomplete)
 			}
 		})
 	}

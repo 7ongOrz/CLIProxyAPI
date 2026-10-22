@@ -24,12 +24,15 @@ func TestTranslateCodexRequestPairReusesEqualPayload(t *testing.T) {
 	}, sdktranslator.ResponseTransform{})
 
 	payload := []byte(`{"model":"test-model","input":[{"role":"user"}]}`)
-	originalTranslated, body := translateCodexRequestPair(from, to, "test-model", payload, bytes.Clone(payload), true)
+	originalTranslated, doc, _, _, err := translateCodexRequestPairDocWithUpdateIntentContext(t.Context(), from, to, "test-model", payload, bytes.Clone(payload), true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if gotCalls := atomic.LoadInt32(&calls); gotCalls != 1 {
 		t.Fatalf("TranslateRequest calls = %d, want 1", gotCalls)
 	}
-	if !bytes.Equal(originalTranslated, body) {
+	if body := doc.Bytes(); !bytes.Equal(originalTranslated, body) {
 		t.Fatalf("translated payloads differ: original=%s body=%s", originalTranslated, body)
 	}
 }
@@ -45,7 +48,10 @@ func TestTranslateCodexRequestPairTranslatesDifferentPayloads(t *testing.T) {
 
 	originalPayload := []byte(`{"model":"test-model","input":[{"role":"system"}]}`)
 	payload := []byte(`{"model":"test-model","input":[{"role":"user"}]}`)
-	originalTranslated, body := translateCodexRequestPair(from, to, "test-model", originalPayload, payload, false)
+	originalTranslated, doc, _, _, err := translateCodexRequestPairDocWithUpdateIntentContext(t.Context(), from, to, "test-model", originalPayload, payload, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if gotCalls := atomic.LoadInt32(&calls); gotCalls != 2 {
 		t.Fatalf("TranslateRequest calls = %d, want 2", gotCalls)
@@ -53,7 +59,7 @@ func TestTranslateCodexRequestPairTranslatesDifferentPayloads(t *testing.T) {
 	if !bytes.Equal(originalTranslated, originalPayload) {
 		t.Fatalf("original translated = %s, want %s", originalTranslated, originalPayload)
 	}
-	if !bytes.Equal(body, payload) {
+	if body := doc.Bytes(); !bytes.Equal(body, payload) {
 		t.Fatalf("body = %s, want %s", body, payload)
 	}
 }

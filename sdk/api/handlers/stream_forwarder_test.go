@@ -25,12 +25,28 @@ func TestPendingStreamErrorReturnsBufferedError(t *testing.T) {
 	}
 }
 
-func TestValidateSSEDataJSONAllowsMultilinePayload(t *testing.T) {
-	chunk := []byte("event: response.completed\n" +
-		"data: {\"type\":\"response.completed\",\n" +
-		"data: \"response\":{\"status\":\"completed\"}}\n\n")
-	if err := validateSSEDataJSON(chunk); err != nil {
-		t.Fatalf("validateSSEDataJSON() error = %v, want nil", err)
+func TestSSEJSONValidationStateAllowsMultilinePayload(t *testing.T) {
+	var state sseJSONValidationState
+	for _, chunk := range []string{
+		": meta",
+		`data: {"type":"response.done"}` + "\n\n",
+		"event: response.metadata\ndata:\n\n",
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\n",
+		"data: \"response\":{\"parallel_tool_calls\":\ndata: ",
+		"tru",
+		"e,\"text\":\"meta",
+	} {
+		out, err := state.AddChunk([]byte(chunk))
+		if err != nil || openAIResponseStreamCompleted(out) {
+			t.Fatalf("premature result for %q: output=%q err=%v", chunk, out, err)
+		}
+	}
+	out, err := state.AddChunk([]byte("data: sample\"}}\n\n"))
+	if err != nil || !openAIResponseStreamCompleted(out) {
+		t.Fatalf("completion: output=%q err=%v", out, err)
+	}
+	if errFinish := state.Finish(); errFinish != nil {
+		t.Fatalf("Finish() error = %v, want nil", errFinish)
 	}
 }
 

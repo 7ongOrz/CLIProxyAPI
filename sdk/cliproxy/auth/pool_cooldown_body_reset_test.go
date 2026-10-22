@@ -630,6 +630,24 @@ func TestHomeModelCooldownRoundExhaustedRewritesBodyResetFields(t *testing.T) {
 	})
 }
 
+func TestReconcilePoolCooldownTerminalErrorUsesRecordedRecovery(t *testing.T) {
+	now := time.Now()
+	reset := 8 * time.Minute
+	deadline := now.Add(reset).Truncate(time.Second)
+	auth := newIssue9365CodexAuth("9365-recorded")
+	auth.ModelStates = map[string]*ModelState{
+		issue9365CodexModel: {
+			Unavailable:    true,
+			NextRetryAfter: deadline,
+			Quota:          QuotaState{Exceeded: true, NextRecoverAt: deadline},
+		},
+	}
+	manager := newIssue9365CodexManager(t, &customStreamMockExecutor{identifier: "codex"}, auth)
+	stale := newIssue9365UsageLimit429(now.Add(15*time.Second), 15*time.Second)
+	got := manager.ReconcilePoolCooldownTerminalError(context.Background(), []string{"codex"}, issue9365CodexModel, cliproxyexecutor.Options{}, auth.ID, stale)
+	assertCodexEarliestPoolReset(t, got, deadline, reset)
+}
+
 func TestReconcilePoolCooldownTerminalErrorHandlesUnrecordedFailedAuth(t *testing.T) {
 	now := time.Now()
 	shortReset := 8 * time.Minute

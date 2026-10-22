@@ -505,12 +505,13 @@ func TestForwardResponsesWebsocket_MultiTurnResetAndErrorSequenceShift(t *testin
 		close(errCh)
 
 		h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
-		_, _, _, _, errFwd := h.forwardResponsesWebsocket(
+		_, _, _, errFwd := h.forwardResponsesWebsocket(
 			c,
 			writer,
 			func(...any) {},
 			dataCh,
 			errCh,
+			nil,
 			nil,
 			"sess-seq-reset",
 			responsesWebsocketForwardOptions{
@@ -575,6 +576,10 @@ func TestForwardResponsesWebsocket_MultiTurnResetAndErrorSequenceShift(t *testin
 		},
 		[]int64{0, 1, 0, 1, 2, 0, 0, 2},
 	)
+	// Codex needs a numeric status to finish this turn on the open socket.
+	if status := ojson.GetBytesNoCopy(got[len(got)-1].Payload, "status"); status.Type != ojson.Number || status.Int() != http.StatusBadGateway {
+		t.Fatalf("server_error status = %s, want 502", status.Raw)
+	}
 }
 
 func TestForwardResponsesWebsocket_TerminalErrorNormalizationAndSequenceShift(t *testing.T) {
@@ -606,7 +611,7 @@ func TestForwardResponsesWebsocket_TerminalErrorNormalizationAndSequenceShift(t 
 		close(errCh)
 
 		h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
-		_, _, _, _, errFwd := h.forwardResponsesWebsocket(c, writer, func(...any) {}, dataCh, errCh, nil, "sess-seq-term-err")
+		_, _, _, errFwd := h.forwardResponsesWebsocket(c, writer, func(...any) {}, dataCh, errCh, nil, nil, "sess-seq-term-err", responsesWebsocketForwardOptions{})
 		if errFwd != nil && !errors.Is(errFwd, websocket.ErrCloseSent) {
 			serverDone <- errFwd
 			return

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -144,8 +145,29 @@ func (e *CodexAutoExecutor) UpstreamDisconnectChan(sessionID string) <-chan erro
 	return e.wsExec.UpstreamDisconnectChan(sessionID)
 }
 
+func (e *CodexAutoExecutor) UpstreamDisconnectGeneration(sessionID string) uint64 {
+	if e == nil || e.wsExec == nil {
+		return 0
+	}
+	return e.wsExec.UpstreamDisconnectGeneration(sessionID)
+}
+
+func (e *CodexAutoExecutor) UpstreamGeneration(sessionID string) uint64 {
+	if e == nil || e.wsExec == nil {
+		return 0
+	}
+	return e.wsExec.UpstreamGeneration(sessionID)
+}
+
+func (e *CodexAutoExecutor) DropUpstreamSession(sessionID string, reason string) {
+	if e == nil || e.wsExec == nil {
+		return
+	}
+	e.wsExec.DropUpstreamSession(sessionID, reason)
+}
+
 func codexShouldUseWebsockets(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
-	if isCodexOpenAIImageRequest(opts) {
+	if isCodexOpenAIImageRequest(opts) || cliproxyexecutor.RequiredUpstreamHTTP(ctx) {
 		return false
 	}
 	if cliproxyexecutor.DownstreamWebsocket(ctx) {
@@ -252,6 +274,7 @@ func (e *CodexWebsocketsExecutor) InterruptExecutionSession(ctx context.Context,
 	// Account checks may call back into the auth manager; do not hold session
 	// locks across them. Take the lifecycle snapshot only after they finish.
 	authEnabled := cliproxyexecutor.WebsocketAuthEnabled(ctx, authID)
+	acknowledge := cliproxyexecutor.WebsocketInterruptAckHandler(ctx)
 	sess.connMu.Lock()
 	if sess.conn != conn {
 		sess.connMu.Unlock()
@@ -270,8 +293,11 @@ func (e *CodexWebsocketsExecutor) InterruptExecutionSession(ctx context.Context,
 	active := liveChannel && !sess.activeResponseTerminal &&
 		(sess.activeResponseID == "" || sess.activeResponseID == targetID)
 	var disconnectErr error
-	if sess.terminalConn == conn {
+	if sess.responseStateConn == conn {
 		disconnectErr = sess.terminalErr
+	}
+	if active && authEnabled && disconnectErr == nil && acknowledge != nil {
+		sess.interruptAckHandler = acknowledge
 	}
 	// Terminal state and the active channel must belong to one snapshot:
 	// completion can otherwise land between the checks and produce a stale 400.
@@ -281,6 +307,12 @@ func (e *CodexWebsocketsExecutor) InterruptExecutionSession(ctx context.Context,
 		return disconnectErr
 	}
 	if alreadyTerminal {
+		if acknowledge != nil {
+			ack, _ := json.Marshal(map[string]string{
+				"type": "response.interrupt.accepted", "response_id": ojson.GetBytes(payload, "response_id").String(),
+			})
+			acknowledge(ack)
+		}
 		log.WithField("outcome", "already_terminal").Debug("codex websockets: response.interrupt handled")
 		return nil
 	}

@@ -287,31 +287,42 @@ func TestResponsesLastActiveCodexCredentialReportsEarliestPoolReset(t *testing.T
 	})
 }
 
-func assertResponsesWebsocketPoolCooldownFrame(t *testing.T, errFrame []byte, wantDeadline time.Time, wantReset time.Duration) {
+func assertResponsesWebsocketPoolCooldownFrame(t *testing.T, errFrame []byte, wantEvent, wantKind string, wantDeadline time.Time) {
 	t.Helper()
-	if gotType := ojson.GetBytesNoCopy(errFrame, "type").String(); gotType != wsEventTypeError {
-		t.Fatalf("type = %q, want %q; frame=%s", gotType, wsEventTypeError, errFrame)
+	frame := ojson.ParseBytes(errFrame)
+	if gotType := frame.Get("type").String(); gotType != wantEvent {
+		t.Fatalf("type = %q, want %q; frame=%s", gotType, wantEvent, errFrame)
 	}
-	if gotStatus := ojson.GetBytesNoCopy(errFrame, "status").Int(); gotStatus != http.StatusTooManyRequests {
+	payload := frame.Get("error")
+	retryAfterHeader := frame.Get("headers.Retry-After").String()
+	if wantEvent == wsEventTypeFailed {
+		if frame.Get("response.status").String() != "failed" || frame.Get("response.id").String() != "resp_duplex_failed" {
+			t.Fatalf("expected the original failed response; frame=%s", errFrame)
+		}
+		payload = frame.Get("response.error")
+		retryAfterHeader = payload.Get("headers.retry-after").String()
+	} else if gotStatus := frame.Get("status").Int(); gotStatus != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429; frame=%s", gotStatus, errFrame)
 	}
-	if gotErrType := ojson.GetBytesNoCopy(errFrame, "error.type").String(); gotErrType != "usage_limit_reached" {
-		t.Fatalf("error.type = %q, want usage_limit_reached; frame=%s", gotErrType, errFrame)
+	if got := payload.Get("type").String(); got != wantKind {
+		t.Fatalf("error.type = %q, want %q; frame=%s", got, wantKind, errFrame)
 	}
-	gotResetsAt := ojson.GetBytesNoCopy(errFrame, "error.resets_at").Int()
+	wantSec := int64(time.Until(wantDeadline) / time.Second)
+	retryAfterSec, errParse := strconv.ParseInt(retryAfterHeader, 10, 64)
+	if errParse != nil || retryAfterSec < wantSec-10 || retryAfterSec > wantSec+10 {
+		t.Fatalf("retry-after = %q, want near %d (+/-10s); frame=%s", retryAfterHeader, wantSec, errFrame)
+	}
+	if wantKind == "rate_limit_error" {
+		if payload.Get("code").String() != "rate_limit_exceeded" {
+			t.Fatalf("expected the original rate limit code; frame=%s", errFrame)
+		}
+		return
+	}
+	gotResetsAt := payload.Get("resets_at").Int()
 	if gotResetsAt < wantDeadline.Unix()-10 || gotResetsAt > wantDeadline.Unix()+10 {
 		t.Fatalf("error.resets_at = %d, want near %d (+/-10s); frame=%s", gotResetsAt, wantDeadline.Unix(), errFrame)
 	}
-	gotResetsIn := ojson.GetBytesNoCopy(errFrame, "error.resets_in_seconds").Int()
-	wantSec := int64(wantReset / time.Second)
-	if gotResetsIn < wantSec-10 || gotResetsIn > wantSec+10 {
-		t.Fatalf("error.resets_in_seconds = %d, want near %d (+/-10s); frame=%s", gotResetsIn, wantSec, errFrame)
-	}
-	retryAfterHeader := ojson.GetBytesNoCopy(errFrame, "headers.Retry-After").String()
-	retryAfterSec, errParse := strconv.ParseInt(retryAfterHeader, 10, 64)
-	if errParse != nil || retryAfterSec <= 0 {
-		t.Fatalf("headers.Retry-After = %q, want positive integer seconds; frame=%s", retryAfterHeader, errFrame)
-	}
+	gotResetsIn := payload.Get("resets_in_seconds").Int()
 	if diff := gotResetsIn - retryAfterSec; diff < -1 || diff > 1 {
 		t.Fatalf("error.resets_in_seconds (%d) drifted from headers.Retry-After (%d); frame=%s", gotResetsIn, retryAfterSec, errFrame)
 	}
@@ -475,52 +486,59 @@ func TestResponsesWebsocketPinnedSubsequentTurnExhaustionRewritesBodyResetFields
 			if mockExec.turn2PinnedAuthID != activeAuth.ID {
 				t.Fatalf("turn 2 PinnedAuthMetadataKey = %q, want %q (turn 2 must execute under pinned websocket auth)", mockExec.turn2PinnedAuthID, activeAuth.ID)
 			}
-			assertResponsesWebsocketPoolCooldownFrame(t, errFrame, shortDeadline, shortReset)
+			assertResponsesWebsocketPoolCooldownFrame(t, errFrame, wsEventTypeError, "usage_limit_reached", shortDeadline)
 		})
 	}
 }
 
-func TestResponsesWebsocketDuplexSubsequentTurnQuota429RewritesBodyResetFields(t *testing.T) {
+func TestResponsesWebsocketDuplexSubsequentTurn429UsesPoolDeadline(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	shortReset := 8 * time.Minute
 	longReset := 4*time.Hour + 45*time.Minute
+	longSeconds := int64(longReset / time.Second)
+	longDeadline := time.Now().Add(longReset).Unix()
 
+	// The nested 15s hint conflicts with the 4h45m recorded for this credential.
+	// The sibling recovers first, in 8m.
 	cases := []struct {
-		name       string
-		quotaFrame func(longDeadline time.Time, longReset time.Duration) string
+		name      string
+		wantEvent string
+		wantKind  string
+		frame     string
 	}{
 		{
-			name: "error_frame",
-			quotaFrame: func(longDeadline time.Time, longReset time.Duration) string {
-				return fmt.Sprintf(
-					`{"type":"error","status":429,"headers":{"Retry-After":"%d","X-Upstream-Trace":"keep"},"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","headers":{"retry-after":"%d","x-nested":"keep"},"resets_at":%d,"resets_in_seconds":%d}}`,
-					int64(longReset/time.Second),
-					int64(longReset/time.Second),
-					longDeadline.Unix(),
-					int64(longReset/time.Second),
-				)
-			},
+			name:      "error_frame",
+			wantEvent: wsEventTypeError,
+			wantKind:  "usage_limit_reached",
+			frame: fmt.Sprintf(
+				`{"type":"error","status":429,"headers":{"Retry-After":"%d","X-Upstream-Trace":"keep"},"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","headers":{"retry-after":"15","x-nested":"keep"},"resets_at":%d,"resets_in_seconds":%d}}`,
+				longSeconds, longDeadline, longSeconds,
+			),
 		},
 		{
-			name: "response_failed_frame",
-			quotaFrame: func(longDeadline time.Time, longReset time.Duration) string {
-				return fmt.Sprintf(
-					`{"type":"response.failed","response":{"id":"resp_duplex_failed","status":"failed","error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":%d,"resets_in_seconds":%d}}}`,
-					longDeadline.Unix(),
-					int64(longReset/time.Second),
-				)
-			},
+			name:      "rate_limit",
+			wantEvent: wsEventTypeError,
+			wantKind:  "rate_limit_error",
+			frame: fmt.Sprintf(
+				`{"type":"error","status":429,"headers":{"Retry-After":"%d","X-Upstream-Trace":"keep"},"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Too many requests","headers":{"retry-after":"15","x-nested":"keep"}}}`,
+				longSeconds,
+			),
+		},
+		{
+			name:      "response_failed_frame",
+			wantEvent: wsEventTypeFailed,
+			wantKind:  "usage_limit_reached",
+			frame: fmt.Sprintf(
+				`{"type":"response.failed","response":{"id":"resp_duplex_failed","status":"failed","error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":%d,"resets_in_seconds":%d}}}`,
+				longDeadline, longSeconds,
+			),
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			model := "gpt-5.4-codex-ws-duplex-9365-" + tc.name
-			now := time.Now()
-			shortDeadline := now.Add(shortReset).Truncate(time.Second)
-			longDeadline := now.Add(longReset).Truncate(time.Second)
-			quotaFrame := tc.quotaFrame(longDeadline, longReset)
+			shortDeadline := time.Now().Add(8 * time.Minute).Truncate(time.Second)
 
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, errUpgrade := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil)
@@ -544,7 +562,7 @@ func TestResponsesWebsocketDuplexSubsequentTurnQuota429RewritesBodyResetFields(t
 					t.Errorf("read turn 2: %v", errRead)
 					return
 				}
-				_ = conn.WriteMessage(websocket.TextMessage, []byte(quotaFrame))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(tc.frame))
 				_, _, _ = conn.ReadMessage()
 			}))
 			defer upstream.Close()
@@ -636,8 +654,8 @@ func TestResponsesWebsocketDuplexSubsequentTurnQuota429RewritesBodyResetFields(t
 			if errRead != nil {
 				t.Fatalf("read turn 2 terminal 429 frame: %v", errRead)
 			}
-			assertResponsesWebsocketPoolCooldownFrame(t, errFrame, shortDeadline, shortReset)
-			if tc.name == "error_frame" {
+			assertResponsesWebsocketPoolCooldownFrame(t, errFrame, tc.wantEvent, tc.wantKind, shortDeadline)
+			if tc.wantEvent == wsEventTypeError {
 				if got := ojson.GetBytesNoCopy(errFrame, "headers.X-Upstream-Trace").String(); got != "keep" {
 					t.Fatalf("headers.X-Upstream-Trace = %q, want keep; frame=%s", got, errFrame)
 				}
@@ -729,11 +747,11 @@ func TestNormalizeResponsesWebsocketTerminalErrorReconcilesBodyHeaders(t *testin
 		int64(longReset/time.Second),
 	))
 
-	got, errNorm := normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift(payload, errMsg, 0)
+	got, errNorm := normalizeResponsesWebsocketErrorPayload(payload, errMsg, 0)
 	if errNorm != nil {
-		t.Fatalf("normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift: %v", errNorm)
+		t.Fatalf("normalizeResponsesWebsocketErrorPayload: %v", errNorm)
 	}
-	assertResponsesWebsocketPoolCooldownFrame(t, got, shortDeadline, shortReset)
+	assertResponsesWebsocketPoolCooldownFrame(t, got, wsEventTypeError, "usage_limit_reached", shortDeadline)
 
 	wantRetryAfter := ojson.GetBytesNoCopy(got, "headers.Retry-After").String()
 	if gotVal := ojson.GetBytesNoCopy(got, "headers.X-Top").String(); gotVal != "keep" {

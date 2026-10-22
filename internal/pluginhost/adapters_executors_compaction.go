@@ -193,6 +193,8 @@ func (a *executorAdapter) executeHostResponsesCompaction(ctx context.Context, au
 }
 
 func (a *executorAdapter) executeHostResponsesCompactionStream(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, *pluginapi.UsageAttribution, error) {
+	// Local summaries establish a new downstream transcript boundary.
+	coreexecutor.MarkLocalWebsocketTurn(ctx)
 	baseModel := a.resolveCompactionBaseModel(ctx, req.Model)
 	summaryResp, attribution, errSummary := a.executeHostResponsesCompaction(ctx, auth, req, opts)
 	if errSummary != nil {

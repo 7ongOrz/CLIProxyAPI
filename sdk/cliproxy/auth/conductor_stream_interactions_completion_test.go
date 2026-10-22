@@ -217,9 +217,10 @@ func TestJSONObjectCompletionFlags_InteractionsSSE(t *testing.T) {
 					tc.payload, gotCompleted, gotIncomplete, tc.wantCompleted, tc.wantIncomplete)
 			}
 			sse := []byte("data: " + tc.payload + "\n\n")
-			streamCompleted, streamIncomplete := streamPayloadCompletionFlags(sse)
+			var tracker streamCompletionTracker
+			streamCompleted, streamIncomplete := tracker.Observe(sse)
 			if streamCompleted != tc.wantCompleted || streamIncomplete != tc.wantIncomplete {
-				t.Fatalf("streamPayloadCompletionFlags(%s) = (completed=%v, incomplete=%v), want (completed=%v, incomplete=%v)",
+				t.Fatalf("Observe(%s) = (completed=%v, incomplete=%v), want (completed=%v, incomplete=%v)",
 					tc.payload, streamCompleted, streamIncomplete, tc.wantCompleted, tc.wantIncomplete)
 			}
 		})
@@ -319,9 +320,10 @@ func TestWrapStreamResult_InteractionsSSEInferenceVerified(t *testing.T) {
 			}
 			close(remaining)
 
-			res := manager.wrapStreamResult(
+			res := manager.wrapStreamResultWithCancel(
 				ctx,
-				registered,
+				ctx,
+				registered.Clone,
 				registered.Provider,
 				"gemini-3-flash",
 				"gemini-3-flash",
@@ -332,6 +334,8 @@ func TestWrapStreamResult_InteractionsSSEInferenceVerified(t *testing.T) {
 				false,
 				cliproxyexecutor.Options{},
 				manager.nextExecutionSeq(),
+				time.Now(),
+				nil,
 			)
 			for chunk := range res.Chunks {
 				if chunk.Err != nil {

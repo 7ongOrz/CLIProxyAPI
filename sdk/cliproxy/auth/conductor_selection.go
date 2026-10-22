@@ -3872,10 +3872,8 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 // ReconcilePoolCooldownTerminalError reconciles a terminal 429 error against
 // the full eligible credential pool for the model, ignoring any connection-level
 // pinned auth binding unless the session is strictly bound under
-// session-affinity-rebind-on: never. When failedAuthID is non-empty, that
-// credential is treated as just exhausted (handling disconnect callbacks that
-// can race ahead of recordExecutionResult) and its own retry hint is compared
-// against sibling recovery deadlines.
+// session-affinity-rebind-on: never. A disconnect can precede result accounting.
+// Use the failed credential's retry hint while it still appears available.
 func (m *Manager) ReconcilePoolCooldownTerminalError(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, failedAuthID string, err error) error {
 	return m.reconcilePoolCooldownTerminalErrorAt(ctx, providers, model, opts, failedAuthID, err, time.Now())
 }
@@ -3936,8 +3934,8 @@ func (m *Manager) reconcilePoolCooldownTerminalErrorAt(ctx context.Context, prov
 	}
 	deadline := snap.earliest
 	hasQuota := snap.hasQuotaCooldown
-	if trimmedFailed != "" {
-		if snap.hasOtherUnblocked {
+	if snap.hasUnblocked {
+		if trimmedFailed == "" || snap.hasOtherUnblocked {
 			return err
 		}
 		if hint := errorRetryAfterHintDuration(err, now); hint > 0 {
@@ -3952,8 +3950,6 @@ func (m *Manager) reconcilePoolCooldownTerminalErrorAt(ctx context.Context, prov
 				deadline = existingPool.deadline
 			}
 		}
-	} else if snap.hasUnblocked {
-		return err
 	}
 	if !hasQuota || deadline.IsZero() {
 		return err

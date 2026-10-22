@@ -6,11 +6,16 @@ import (
 )
 
 type downstreamWebsocketContextKey struct{}
-type requireUpstreamWebsocketContextKey struct{}
+type requiredUpstreamTransportKey struct{}
 type upstreamAttemptTrackerContextKey struct{}
 type localWebsocketTurnTrackerContextKey struct{}
 type duplexWebsocketTerminalErrorTrackerContextKey struct{}
 type continuityWaitObserverContextKey struct{}
+
+const (
+	upstreamHTTP      = "http"
+	upstreamWebsocket = "websocket"
+)
 
 // ContinuityWaitObserver notifies a downstream transport when a real continuity wait starts and ends.
 type ContinuityWaitObserver interface {
@@ -58,7 +63,7 @@ func WithoutWebsocketTransport(ctx context.Context) context.Context {
 		ctx = context.Background()
 	}
 	ctx = context.WithValue(ctx, downstreamWebsocketContextKey{}, false)
-	ctx = context.WithValue(ctx, requireUpstreamWebsocketContextKey{}, false)
+	ctx = context.WithValue(ctx, requiredUpstreamTransportKey{}, nil)
 	ctx = context.WithValue(ctx, websocketInputKey{}, nil)
 	ctx = context.WithValue(ctx, localWebsocketTurnTrackerContextKey{}, nil)
 	ctx = context.WithValue(ctx, duplexWebsocketTerminalErrorTrackerContextKey{}, nil)
@@ -72,17 +77,25 @@ func WithRequiredUpstreamWebsocket(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, requireUpstreamWebsocketContextKey{}, true)
+	return context.WithValue(ctx, requiredUpstreamTransportKey{}, upstreamWebsocket)
 }
 
 // RequiredUpstreamWebsocket reports whether falling back to an HTTP upstream would lose request context.
 func RequiredUpstreamWebsocket(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(requiredUpstreamTransportKey{}) == upstreamWebsocket
+}
+
+// WithRequiredUpstreamHTTP pins a websocket fallback turn to HTTP across executor selection.
+func WithRequiredUpstreamHTTP(ctx context.Context) context.Context {
 	if ctx == nil {
-		return false
+		ctx = context.Background()
 	}
-	raw := ctx.Value(requireUpstreamWebsocketContextKey{})
-	enabled, ok := raw.(bool)
-	return ok && enabled
+	return context.WithValue(ctx, requiredUpstreamTransportKey{}, upstreamHTTP)
+}
+
+// RequiredUpstreamHTTP reports whether the handler already selected HTTP for this turn.
+func RequiredUpstreamHTTP(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(requiredUpstreamTransportKey{}) == upstreamHTTP
 }
 
 // WithUpstreamAttemptTracker installs a fresh tracker for one provider execution attempt.
@@ -180,9 +193,8 @@ func LocalWebsocketTurnExecuted(ctx context.Context) bool {
 	return ok && tracker != nil && tracker.executed.Load()
 }
 
-// WithDuplexWebsocketTerminalErrorTracker installs a per-chunk tracker that
-// binds a duplex websocket payload chunk's sequence number to its paired
-// terminal StreamChunk.Err across the data channel.
+// WithDuplexWebsocketTerminalErrorTracker tracks the exact terminal error
+// frame so an earlier local rejection stays in-band.
 func WithDuplexWebsocketTerminalErrorTracker(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -190,11 +202,9 @@ func WithDuplexWebsocketTerminalErrorTracker(ctx context.Context) context.Contex
 	return context.WithValue(ctx, duplexWebsocketTerminalErrorTrackerContextKey{}, &duplexWebsocketTerminalErrorTracker{})
 }
 
-// RecordDuplexWebsocketDataChunk records the 1-based sequence number of each
-// data chunk immediately before it is sent on the stream data channel. When
-// pairedTerminalError is true, that exact sequence number is marked as paired
-// with a terminal StreamChunk.Err.
-func RecordDuplexWebsocketDataChunk(ctx context.Context, pairedTerminalError bool) {
+// RecordDuplexWebsocketDataChunk numbers chunks before delivery. A terminal
+// error is either accounted for on this chunk or paired with a following Err.
+func RecordDuplexWebsocketDataChunk(ctx context.Context, terminalError bool) {
 	if ctx == nil {
 		return
 	}
@@ -203,7 +213,7 @@ func RecordDuplexWebsocketDataChunk(ctx context.Context, pairedTerminalError boo
 		return
 	}
 	seq := tracker.sentSeq.Add(1)
-	if pairedTerminalError {
+	if terminalError {
 		tracker.terminalSeq.Store(seq)
 	}
 }
@@ -222,9 +232,7 @@ func ResetDuplexWebsocketTerminalErrorTracker(ctx context.Context) {
 	tracker.terminalSeq.Store(0)
 }
 
-// IsDuplexWebsocketTerminalErrorChunk reports whether the 1-based data chunk
-// sequence number chunkSeq was emitted as a payload paired with a terminal
-// StreamChunk.Err.
+// IsDuplexWebsocketTerminalErrorChunk identifies the terminal error by its 1-based sequence number.
 func IsDuplexWebsocketTerminalErrorChunk(ctx context.Context, chunkSeq uint64) bool {
 	if ctx == nil || chunkSeq == 0 {
 		return false

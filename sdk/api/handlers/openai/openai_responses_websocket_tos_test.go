@@ -289,7 +289,7 @@ func TestResponsesWebsocketTOSViolationExposes403FrameAndAppealURL(t *testing.T)
 					serverDone <- nil
 					return
 				}
-				_, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, newInMemoryWebsocketTimelineLog(), tc.errMsg, tc.prebuiltFrame)
+				_, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, newInMemoryWebsocketTimelineLog(), tc.errMsg, tc.prebuiltFrame, 0)
 				if !wrote {
 					serverDone <- errors.New("expected terminal TOS error frame to be written")
 					return
@@ -653,7 +653,10 @@ func TestResponsesWebsocketTOSViolationRedactsPLTTokenInFrameAndLogs(t *testing.
 					}
 					close(dataCh)
 					close(errCh)
-					_, _, _, _, errFwd := h.forwardResponsesWebsocket(ctx, writer, func(...any) {}, dataCh, errCh, newInMemoryWebsocketTimelineLog(), "sess-plt-test")
+					_, _, _, errFwd := h.forwardResponsesWebsocket(
+						ctx, writer, func(...any) {}, dataCh, errCh, nil,
+						newInMemoryWebsocketTimelineLog(), "sess-plt-test", responsesWebsocketForwardOptions{},
+					)
 					if !errors.Is(errFwd, websocket.ErrCloseSent) {
 						serverDone <- fmt.Errorf("forwardResponsesWebsocket() err = %v, want %v", errFwd, websocket.ErrCloseSent)
 						return
@@ -661,7 +664,7 @@ func TestResponsesWebsocketTOSViolationRedactsPLTTokenInFrameAndLogs(t *testing.
 					serverDone <- nil
 					return
 				}
-				_, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, newInMemoryWebsocketTimelineLog(), tc.errMsg, tc.prebuiltFrame)
+				_, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, newInMemoryWebsocketTimelineLog(), tc.errMsg, tc.prebuiltFrame, 0)
 				if !wrote || !errors.Is(errTerminate, websocket.ErrCloseSent) {
 					serverDone <- fmt.Errorf("writeResponsesWebsocketTerminalError() = (wrote=%t, err=%v)", wrote, errTerminate)
 					return

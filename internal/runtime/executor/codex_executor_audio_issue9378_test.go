@@ -349,7 +349,7 @@ func TestCodexOpenAIAPIInputAudioNormalizedToAudioURL_Issue9378(t *testing.T) {
 			req := cliproxyexecutor.Request{Model: "gpt-6.3-astra", Payload: chatWavPayload}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: true}
 
-			prepared, errPrep := wsExec.prepareCodexWebsocketStream(context.Background(), tc.auth, req, opts)
+			prepared, errPrep := wsExec.prepareCodexWebsocketStream(context.Background(), tc.auth, req, opts, newEphemeralCodexWebsocketSession())
 			if errPrep != nil {
 				t.Fatalf("prepareCodexWebsocketStream() error = %v", errPrep)
 			}

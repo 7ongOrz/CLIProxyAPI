@@ -13,17 +13,9 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func shouldHandleResponsesWebsocketPrewarmLocally(rawJSON []byte, allowIncrementalInputWithPreviousResponseID bool) bool {
-	if allowIncrementalInputWithPreviousResponseID {
-		return false
-	}
-	var fieldsBuf [2]ojson.Result
-	fields := ojson.GetManyBytesNoCopy(fieldsBuf[:0], rawJSON, "type", "generate")
-	if strings.TrimSpace(fields[0].String()) != wsRequestTypeCreate {
-		return false
-	}
-	generateResult := fields[1]
-	return generateResult.Exists() && !generateResult.Bool()
+func isResponsesWebsocketPrewarm(rawJSON []byte) bool {
+	return ojson.GetBytesNoCopy(rawJSON, "generate").Type == ojson.False &&
+		strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, "type").String()) == wsRequestTypeCreate
 }
 
 func writeResponsesWebsocketSyntheticPrewarm(
@@ -39,13 +31,6 @@ func writeResponsesWebsocketSyntheticPrewarm(
 	}
 	for i := 0; i < len(payloads); i++ {
 		markAPIResponseTimestamp(c)
-		// log.Infof(
-		// 	"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
-		// 	sessionID,
-		// 	websocket.TextMessage,
-		// 	websocketPayloadEventType(payloads[i]),
-		// 	websocketPayloadPreview(payloads[i]),
-		// )
 		if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, payloads[i], time.Now()); errWrite != nil {
 			log.Warnf(
 				"responses websocket: downstream_out write failed id=%s event=%s error=%v",
@@ -59,31 +44,26 @@ func writeResponsesWebsocketSyntheticPrewarm(
 	return strings.Clone(ojson.GetBytesNoCopy(payloads[0], "response.id").String()), nil
 }
 
-// A synthetic warm-up acknowledges input that never reached the upstream.
-// Materialize that input before compacted-history detection can mistake the
-// client's remaining delta for a complete replacement transcript.
-func normalizeResponsesWebsocketPrewarmFollowup(rawJSON, warmupRequest []byte) ([]byte, []byte, *interfaces.ErrorMessage) {
-	var fieldsBuf [2]ojson.Result
-	fields := ojson.GetManyBytesNoCopy(fieldsBuf[:0], rawJSON, "type", "input")
-	requestType := strings.TrimSpace(fields[0].String())
+// A continuation of a warm-up carries a delta, even when it contains compacted
+// history. Keep the prefix for local acknowledgements and upstream replay.
+func normalizeResponsesWebsocketPrewarmFollowup(rawJSON, warmupRequest []byte, supportsCompactionReplay func(ojson.Result) bool) ([]byte, *interfaces.ErrorMessage) {
+	requestType := strings.TrimSpace(ojson.GetBytes(rawJSON, "type").String())
 	if requestType != wsRequestTypeCreate && requestType != wsRequestTypeAppend {
-		return nil, warmupRequest, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("unsupported websocket request type: %s", requestType)}
+		return nil, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("unsupported websocket request type: %s", requestType)}
 	}
-	input := fields[1]
-	if !input.IsArray() {
-		return nil, warmupRequest, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("websocket request requires array field: input")}
+	input, errInput := responsesWebsocketFollowupInput(rawJSON)
+	if errInput != nil {
+		return nil, errInput
 	}
-	merged, errMerge := mergeResponsesWebsocketInput(warmupRequest, []byte("[]"), input.Raw)
+	merged, errMerge := mergeResponsesWebsocketInput(warmupRequest, nil, input.Array())
 	if errMerge != nil {
-		return nil, warmupRequest, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errMerge}
+		return nil, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errMerge}
 	}
 	doc := ojson.NewDoc(rawJSON)
-	normalizeResponseTranscriptReplacementDoc(doc, warmupRequest)
 	if errSet := doc.SetRaw("input", merged); errSet != nil {
-		return nil, warmupRequest, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errSet}
+		return nil, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errSet}
 	}
-	normalized := doc.Bytes()
-	return normalized, normalized, nil
+	return normalizeResponseCreateRequest(doc, warmupRequest, supportsCompactionReplay(doc.Get("input")))
 }
 
 func syntheticResponsesWebsocketPrewarmPayloads(requestJSON []byte) ([][]byte, error) {
@@ -133,37 +113,18 @@ func inputContainsFullTranscript(input ojson.Result) bool {
 		return false
 	}
 	for _, item := range input.Array() {
-		t := item.Get("type").String()
-		if t == "compaction" || t == "compaction_summary" {
+		if isResponsesWebsocketCompactionReplayItemType(item.Get("type").String()) {
 			return true
 		}
 	}
 	return false
 }
 
-func inputWithoutCompactionItems(input ojson.Result) string {
-	if !input.IsArray() {
-		return normalizeJSONArrayRaw([]byte(input.Raw))
+func isResponsesWebsocketCompactionReplayItemType(t string) bool {
+	switch strings.TrimSpace(t) {
+	case "compaction", "compaction_summary", "context_compaction":
+		return true
+	default:
+		return false
 	}
-	filtered := make([]string, 0, len(input.Array()))
-	for _, item := range input.Array() {
-		t := item.Get("type").String()
-		if t == "compaction" || t == "compaction_summary" {
-			continue
-		}
-		filtered = append(filtered, item.Raw)
-	}
-	return "[" + strings.Join(filtered, ",") + "]"
-}
-
-func normalizeJSONArrayRaw(raw []byte) string {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
-		return "[]"
-	}
-	result := ojson.Parse(trimmed)
-	if result.Type == ojson.JSON && result.IsArray() {
-		return trimmed
-	}
-	return "[]"
 }

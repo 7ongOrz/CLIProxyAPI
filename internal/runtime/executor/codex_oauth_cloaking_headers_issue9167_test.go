@@ -24,7 +24,7 @@ func TestCodexCloakingRespectsConfiguredOAuthUserAgent(t *testing.T) {
 				}
 				req.Header.Set("User-Agent", "existing-ua")
 				req.Header.Set("Originator", "existing-origin")
-				applyCodexHeadersFromSources(req, auth, token, false, cfg, ginHeaders)
+				applyCodexHeaders(req, auth, token, false, cfg, ginHeaders)
 				return req.Header
 			},
 		},
@@ -38,7 +38,7 @@ func TestCodexCloakingRespectsConfiguredOAuthUserAgent(t *testing.T) {
 				}
 				req.Header.Set("User-Agent", "existing-ua")
 				req.Header.Set("Originator", "existing-origin")
-				applyCodexHeadersFromSources(req, auth, token, true, cfg, ginHeaders)
+				applyCodexHeaders(req, auth, token, true, cfg, ginHeaders)
 				return req.Header
 			},
 		},

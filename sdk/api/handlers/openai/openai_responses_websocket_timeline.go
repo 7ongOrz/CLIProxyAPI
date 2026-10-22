@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	requestlogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	log "github.com/sirupsen/logrus"
@@ -195,24 +196,6 @@ func writeWebsocketTimelineBuilder(builder *strings.Builder, data []byte) {
 	builder.Write(data)
 }
 
-func appendWebsocketEvent(builder *strings.Builder, eventType string, payload []byte) {
-	if builder == nil {
-		return
-	}
-	trimmedPayload := bytes.TrimSpace(payload)
-	if len(trimmedPayload) == 0 {
-		return
-	}
-	if builder.Len() > 0 {
-		builder.WriteString("\n")
-	}
-	builder.WriteString("websocket.")
-	builder.WriteString(eventType)
-	builder.WriteString("\n")
-	builder.Write(trimmedPayload)
-	builder.WriteString("\n")
-}
-
 func websocketPayloadEventType(payload []byte) string {
 	eventType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
 	if eventType == "" {
@@ -221,14 +204,13 @@ func websocketPayloadEventType(payload []byte) string {
 	return eventType
 }
 
-func websocketPayloadPreview(payload []byte) string {
-	trimmedPayload := bytes.TrimSpace(payload)
-	if len(trimmedPayload) == 0 {
-		return "<empty>"
-	}
-	previewText := strings.ReplaceAll(string(trimmedPayload), "\n", "\\n")
-	previewText = strings.ReplaceAll(previewText, "\r", "\\r")
-	return previewText
+func logResponsesWebsocketDownstreamError(sessionID string, payload []byte) {
+	log.WithFields(log.Fields{
+		"id":     sessionID,
+		"type":   websocket.TextMessage,
+		"event":  websocketPayloadEventType(payload),
+		"status": clienterror.CodexErrorStatus(payload),
+	}).Info("responses websocket: downstream_out")
 }
 
 func isResponsesWebsocketCompletionEvent(eventType string) bool {
@@ -255,21 +237,9 @@ func (e *responsesWebsocketPayloadError) StatusCode() int {
 }
 
 func responsesWebsocketErrorMessageFromPayload(payload []byte) *interfaces.ErrorMessage {
-	status := int(ojson.GetBytesNoCopy(payload, "status").Int())
-	if status <= 0 {
-		status = int(ojson.GetBytesNoCopy(payload, "status_code").Int())
-	}
-	if status <= 0 {
-		status = int(ojson.GetBytesNoCopy(payload, "response.error.status").Int())
-	}
-	if status <= 0 {
-		status = int(ojson.GetBytesNoCopy(payload, "response.error.status_code").Int())
-	}
-	if isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) {
-		status = http.StatusTooManyRequests
-	}
-	if status <= 0 {
-		status = http.StatusInternalServerError
+	status := clienterror.CodexFailureStatus(payload)
+	if status == 0 {
+		status = http.StatusBadGateway
 	}
 
 	trimmedPayload := bytes.TrimSpace(payload)
@@ -283,6 +253,17 @@ func responsesWebsocketErrorMessageFromPayload(payload []byte) *interfaces.Error
 		}
 	}
 	return &interfaces.ErrorMessage{StatusCode: status, Error: fmt.Errorf("%s", http.StatusText(status))}
+}
+
+func responsesWebsocketIncompleteErrorMessageFromPayload(payload []byte) *interfaces.ErrorMessage {
+	reason := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "response.incomplete_details.reason").String()))
+	if reason == "" {
+		reason = "unknown"
+	}
+	return &interfaces.ErrorMessage{
+		StatusCode: http.StatusBadRequest,
+		Error:      fmt.Errorf("Incomplete response returned, reason: %s", reason),
+	}
 }
 
 func setWebsocketTimelineBody(c *gin.Context, body string) {
@@ -322,13 +303,6 @@ func appendWebsocketTimelineDisconnect(timeline websocketTimelineAppender, err e
 	if timeline != nil {
 		timeline.Append("disconnect", []byte(err.Error()), timestamp)
 	}
-}
-
-func appendWebsocketTimelineEvent(builder *strings.Builder, eventType string, payload []byte, timestamp time.Time) {
-	if builder == nil {
-		return
-	}
-	writeWebsocketTimelineBuilder(builder, formatWebsocketTimelineEvent(eventType, payload, timestamp))
 }
 
 func formatWebsocketTimelineEvent(eventType string, payload []byte, timestamp time.Time) []byte {

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +32,7 @@ func TestCodexPersistentRequiresSDKSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(tc.body)}
 			opts := cliproxyexecutor.Options{SourceFormat: tc.format}
-			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), auth, req, opts)
+			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), auth, req, opts, newEphemeralCodexWebsocketSession())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -66,7 +67,7 @@ func TestCodexSDKPersistentRouting(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := cliproxyexecutor.Request{Model: model, Payload: []byte(payload)}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: req.Payload}
-			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), tc.auth, req, opts)
+			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), tc.auth, req, opts, newEphemeralCodexWebsocketSession())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,7 +138,7 @@ func TestCodexSDKPersistentConfigurationUpdate(t *testing.T) {
 			info := registry.LookupStaticModelInfo(model)
 			info.SupportConfigurationUpdate = updates
 			req := cliproxyexecutor.Request{Model: model, Payload: []byte(raw), Metadata: map[string]any{"cliproxy.resolved_codex_oauth_model_info": info}}
-			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://proxy.example.com"), req, opts)
+			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://proxy.example.com"), req, opts, newEphemeralCodexWebsocketSession())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -172,7 +173,7 @@ func TestCodexSDKPersistentReplay(t *testing.T) {
 	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
 	req := cliproxyexecutor.Request{Model: "gpt-6.3-astra", Payload: []byte(raw)}
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
-	prepared, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://proxy.example.com"), req, opts)
+	prepared, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://proxy.example.com"), req, opts, newEphemeralCodexWebsocketSession())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +212,7 @@ func TestCodexSDKPersistentBudgetBeforeConfigurationUpdate(t *testing.T) {
 	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
 	req := cliproxyexecutor.Request{Model: "gpt-6.3-astra", Payload: []byte(payload)}
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
-	prepared, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://proxy.example.com"), req, opts)
+	prepared, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://proxy.example.com"), req, opts, newEphemeralCodexWebsocketSession())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +239,7 @@ func TestCodexSDKPersistentGuards(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(tc.body)}
-			_, err := exec.prepareCodexWebsocketStream(t.Context(), auth, req, opts)
+			_, err := exec.prepareCodexWebsocketStream(t.Context(), auth, req, opts, newEphemeralCodexWebsocketSession())
 			if status, ok := err.(interface{ StatusCode() int }); !ok || status.StatusCode() != 400 || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected 400 mentioning %q, got %v", tc.want, err)
 			}
@@ -271,7 +272,7 @@ func TestCodexNativePersistentModeOwnsContext(t *testing.T) {
 			}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, Headers: map[string][]string{"User-Agent": {tc.ua}}}
 			req := cliproxyexecutor.Request{Model: "gpt-6.3-astra", Payload: body.Bytes()}
-			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), auth, req, opts)
+			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), auth, req, opts, newEphemeralCodexWebsocketSession())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -303,7 +304,7 @@ func TestCodexSDKPersistentUsesSelectedCapabilities(t *testing.T) {
 				info.Thinking = &registry.ThinkingSupport{Modes: []string{"persistent"}}
 			}
 			req := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(raw), Metadata: map[string]any{"cliproxy.resolved_codex_oauth_model_info": info}}
-			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), auth, req, opts)
+			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), auth, req, opts, newEphemeralCodexWebsocketSession())
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("want %s, got %v", tc.wantError, err)
@@ -341,13 +342,14 @@ func TestCodexSDKPersistentTokenCountAndPreviousID(t *testing.T) {
 	if got := count(sdk); got != base {
 		t.Fatalf("filtered %d, want %d", got, base)
 	}
-	req.Payload = []byte(`{"previous_response_id":"resp_1","input":[{"type":"function_call_output","call_id":"call_1","output":"done"}],` + persistentSDKSettings + `}`)
+	req.Payload = []byte(`{"event_id":"evt-persistent","previous_response_id":"resp_1","input":[{"type":"function_call_output","call_id":"call_1","output":"done"}],` + persistentSDKSettings + `}`)
 	_, err := exec.CountTokens(t.Context(), auth, req, opts)
 	if err == nil || !strings.Contains(err.Error(), "previous_response_id") {
 		t.Fatalf("expected request for full replay, got %v", err)
 	}
-	_, err = NewCodexWebsocketsExecutor(cfg).prepareCodexWebsocketStream(t.Context(), auth, req, opts)
-	if !cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
-		t.Fatalf("expected WS full-context retry, got %v", err)
+	_, err = NewCodexWebsocketsExecutor(cfg).prepareCodexWebsocketStream(t.Context(), auth, req, opts, newEphemeralCodexWebsocketSession())
+	var turnErr *cliproxyexecutor.UpstreamWebsocketTurnError
+	if !errors.As(err, &turnErr) || !turnErr.FullContextRequired || turnErr.EventID != "evt-persistent" {
+		t.Fatalf("expected WS full-context retry for evt-persistent, got %#v", err)
 	}
 }

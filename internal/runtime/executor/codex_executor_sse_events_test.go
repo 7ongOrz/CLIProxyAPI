@@ -66,6 +66,17 @@ func TestCodexExecuteStreamTreatsAnEventSplitAcrossDataLinesAsOneEvent(t *testin
 	}
 }
 
+func TestCodexExecuteStreamPreservesCommentAndEmptyDataBoundaries(t *testing.T) {
+	stream := ": keepalive\ndata:\n\n" + `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}` + "\n\n"
+	for _, buffered := range []bool{false, true} {
+		got := strings.Join(codexStreamChunks(t, stream, buffered), "")
+		lines := strings.SplitN(got, "\n", 3)
+		if len(lines) < 3 || lines[0] != ": keepalive" || strings.TrimSpace(lines[1]) != "data:" {
+			t.Fatalf("buffered=%t: SSE lines merged in %q", buffered, got)
+		}
+	}
+}
+
 func cloneLogHooks(src log.LevelHooks) log.LevelHooks {
 	cloned := make(log.LevelHooks, len(src))
 	for lvl, hooks := range src {

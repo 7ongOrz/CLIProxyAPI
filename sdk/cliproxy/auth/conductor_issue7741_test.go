@@ -16,9 +16,11 @@ func TestIssue7741WrapStreamResultClosesOnCancellationDuringUpstreamStall(t *tes
 	t.Cleanup(func() { close(remaining) })
 
 	manager := NewManager(nil, nil, nil)
-	result := manager.wrapStreamResult(
+	auth := &Auth{ID: "issue7741-auth", Provider: "issue7741"}
+	result := manager.wrapStreamResultWithCancel(
 		ctx,
-		&Auth{ID: "issue7741-auth", Provider: "issue7741"},
+		ctx,
+		auth.Clone,
 		"issue7741",
 		"issue7741-model",
 		"issue7741-model",
@@ -29,6 +31,8 @@ func TestIssue7741WrapStreamResultClosesOnCancellationDuringUpstreamStall(t *tes
 		false,
 		cliproxyexecutor.Options{},
 		1,
+		time.Now(),
+		nil,
 	)
 
 	go func() {

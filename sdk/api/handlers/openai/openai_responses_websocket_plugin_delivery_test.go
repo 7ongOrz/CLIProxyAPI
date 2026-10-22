@@ -384,11 +384,13 @@ func TestForwardResponsesWebsocketPostCompletedDisconnectCancelsWithNil(t *testi
 
 			done := make(chan error, 1)
 			go func() {
-				_, _, _, _, errFwd := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+				handler := NewOpenAIResponsesAPIHandler(&handlers.BaseAPIHandler{})
+				_, _, _, errFwd := handler.forwardResponsesWebsocket(
 					c,
 					newResponsesWebsocketWriter(serverConn),
 					cancelFn,
 					dataCh,
+					nil,
 					nil,
 					nil,
 					"sess-post-completed",
@@ -415,7 +417,12 @@ func TestForwardResponsesWebsocketPostCompletedDisconnectCancelsWithNil(t *testi
 
 			select {
 			case errFwd := <-done:
-				if !errors.Is(errFwd, closeErr) {
+				// The fork finishes the turn as soon as the completion reaches the client.
+				if tc.sendCompleted {
+					if errFwd != nil {
+						t.Fatalf("completed forward error = %v, want nil", errFwd)
+					}
+				} else if !errors.Is(errFwd, closeErr) {
 					t.Fatalf("errFwd = %v, want %v", errFwd, closeErr)
 				}
 			case <-time.After(3 * time.Second):
@@ -568,17 +575,16 @@ func TestResponsesWebsocketWriteErrorAfterTerminalChunkReportsFailure(t *testing
 	}
 
 	dataChan, _, errChan := h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), "agy/gemini-4-neon", []byte("{\"model\":\"agy/gemini-4-neon\",\"stream\":true}"), "")
-	_, _, _, _, errFwd := h.forwardResponsesWebsocket(
+	_, _, _, errFwd := h.forwardResponsesWebsocket(
 		c,
 		newResponsesWebsocketWriter(serverConn),
 		cliCancel,
 		dataChan,
 		errChan,
 		nil,
+		nil,
 		"sess-write-err",
-		responsesWebsocketForwardOptions{
-			canComplete: func() bool { return usage.StreamDeliverySupported(cliCtx) },
-		},
+		responsesWebsocketForwardOptions{},
 	)
 	cliCancel(nil)
 	if errFwd == nil {
@@ -751,12 +757,14 @@ func TestForwardResponsesWebsocketClosedDataWithCanceledContextPreservesClientCa
 			}
 		}
 
-		_, _, _, errMsg, errFwd := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+		handler := NewOpenAIResponsesAPIHandler(&handlers.BaseAPIHandler{})
+		_, errMsg, _, errFwd := handler.forwardResponsesWebsocket(
 			c,
 			nil,
 			cancelFn,
 			dataCh,
 			errCh,
+			nil,
 			nil,
 			"sess-closed-data-race",
 			responsesWebsocketForwardOptions{
@@ -799,7 +807,6 @@ func TestReadResponsesWebsocketInputServerCloseDoesNotMarkClientDisconnected(t *
 	socketCtx, cancelSocket := context.WithCancelCause(context.Background())
 	defer cancelSocket(nil)
 	writer := newResponsesWebsocketWriter(serverConn)
-	var epoch atomic.Uint64
 	var clientDisconnected atomic.Bool
 
 	_, inputDone := readResponsesWebsocketInput(
@@ -810,7 +817,6 @@ func TestReadResponsesWebsocketInputServerCloseDoesNotMarkClientDisconnected(t *
 		newResponsesLocalInterrupt(),
 		writer,
 		nil,
-		&epoch,
 		&clientDisconnected,
 	)
 
@@ -860,12 +866,15 @@ func (e *authFragmentedTerminalStreamExecutor) ExecuteStream(ctx context.Context
 		chunks <- coreexecutor.StreamChunk{
 			Payload: []byte("event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":1,\"response\":{\"id\":\"resp_auth_frag_1\",\"status\":\"in_progress\",\"model\":\"auth-ws-frag-model\"}}\n\n"),
 		}
-		// Split the response.completed SSE JSON object across two stream chunks.
+		// Split the data field name and the newline after a heartbeat.
 		chunks <- coreexecutor.StreamChunk{
-			Payload: []byte("event: response.completed\ndata: {\"type\":\"response."),
+			Payload: []byte("event: response.completed\nda"),
 		}
 		chunks <- coreexecutor.StreamChunk{
-			Payload: []byte("completed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_auth_frag_1\",\"status\":\"completed\",\"model\":\"auth-ws-frag-model\",\"output\":[],\"usage\":{\"input_tokens\":40,\"output_tokens\":10,\"total_tokens\":50}}}\n\n"),
+			Payload: []byte("ta: {\"type\":\"response.completed\",\"sequence_number\":2,\n: keep-alive"),
+		}
+		chunks <- coreexecutor.StreamChunk{
+			Payload: []byte("\ndata: \"response\":{\"id\":\"resp_auth_frag_1\",\"status\":\"completed\",\"model\":\"auth-ws-frag-model\",\"output\":[],\"usage\":{\"input_tokens\":40,\"output_tokens\":10,\"total_tokens\":50}}}\n\n"),
 		}
 		<-ctx.Done()
 	}()

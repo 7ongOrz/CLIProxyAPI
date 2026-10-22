@@ -220,20 +220,10 @@ func (m *Manager) lockAuthMutationWithPersistCancel(ctx context.Context, id stri
 	}, nil
 }
 
-// persistLocked requires m.mu and the credential mutation gate. Never pass a
-// published object to Store.Save: readers and runtime-only writers remain live
-// during I/O. Only the store's delta is merged back, preserving intervening edits.
-func (m *Manager) persistLocked(ctx context.Context, auth *Auth) error {
-	_, _, err := m.persistLockedWithAdoption(ctx, auth)
-	return err
-}
-
-// persistLockedWithAdoption persists auth like persistLocked and additionally
-// reconciles credential version, refresh timestamp, rejection/renewal flags, and
-// auth-grant cooldown state when Store.Save adopts newer disk credentials.
-// Callers must schedule refresh and persist cooldown changes after unlocking m.mu
-// when adopted / cooldownChanged are true.
-func (m *Manager) persistLockedWithAdoption(ctx context.Context, auth *Auth) (bool, bool, error) {
+// persistLocked saves a private snapshot under the credential mutation gate.
+// It returns the displaced snapshot only when the store adopted different credentials.
+// The caller owns versioning and recovery against the final saved grant.
+func (m *Manager) persistLocked(ctx context.Context, auth *Auth) (*Auth, error) {
 	before := auth.Clone()
 	saved := auth.Clone()
 	m.mu.Unlock()
@@ -243,34 +233,36 @@ func (m *Manager) persistLockedWithAdoption(ctx context.Context, auth *Auth) (bo
 	if saved.codexOuterBaseline != "" {
 		auth.codexOuterBaseline = saved.codexOuterBaseline
 	}
-	adopted, cooldownChanged := m.reconcileAdoptedCredentialsAfterPersistLocked(before, auth, time.Now())
-	return adopted, cooldownChanged, err
-}
-
-func (m *Manager) reconcileAdoptedCredentialsAfterPersistLocked(before, auth *Auth, now time.Time) (bool, bool) {
-	if before == nil || auth == nil || !CredentialsChanged(before, auth) {
-		return false, false
-	}
 	if auth.RegistrationEpoch != 0 && m.authEpochs[auth.ID] != auth.RegistrationEpoch {
-		return false, false
+		return nil, err
 	}
-	if now.IsZero() {
-		now = time.Now()
+	if !CredentialsChanged(before, auth) {
+		return nil, err
 	}
 	if outerCredentialsChanged(before, auth) {
 		clearRefreshTimestampAttributes(auth)
 		auth.LastRefreshedAt = ReconcileLastRefreshedAt(before, auth, true)
 	}
+	return before, err
+}
+
+// persistLockedWithAdoption applies a store rotation outside the update path.
+// Callers schedule refresh and persist cooldown changes after releasing m.mu.
+func (m *Manager) persistLockedWithAdoption(ctx context.Context, auth *Auth) (bool, bool, error) {
+	before, err := m.persistLocked(ctx, auth)
+	if before == nil {
+		return false, false, err
+	}
 	auth.CredentialVersion = max(auth.CredentialVersion, before.CredentialVersion, 1) + 1
 	auth.Generation = max(auth.Generation, before.Generation) + 1
-	cooldownChanged := m.reconcileAdoptedAuthGrantStateLocked(before, auth, now)
+	cooldownChanged := m.reconcileAdoptedAuthGrantStateLocked(before, auth, time.Now())
 	if m.deferredRefreshLog != nil && auth.ID != "" {
 		delete(m.deferredRefreshLog, auth.ID)
 	}
 	if auth.ID != "" && m.auths[auth.ID] == auth {
 		m.notifyAuthChangeLocked(auth.ID)
 	}
-	return true, cooldownChanged
+	return true, cooldownChanged, err
 }
 
 // mergeAdoptedGrantPrior merges the latest runtime auth state (existing) with
@@ -342,7 +334,7 @@ func (m *Manager) reconcileAdoptedAuthGrantStateLocked(prior, auth *Auth, now ti
 	cooldownChanged := false
 	applyPreservedRejectedTokens(prior, auth, false)
 	applyPreservedRenewalState(prior, auth, updateModeReplace, now)
-	if auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken {
+	if activeCredentialRecovered(prior, auth, false) {
 		auth.RefreshFailures = 0
 		if authHasUnchangedRejectedRefreshToken(auth) {
 			if exp, okExp := auth.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.After(now) {

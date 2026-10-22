@@ -213,7 +213,8 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	}
 
 	// 1. Refresh Lifecycle Timestamps
-	applyPreservedRejectedTokens(current, merged, true)
+	activeRefreshed := activeCredentialRefreshed(current, merged)
+	applyPreservedRejectedTokens(current, merged, activeRefreshed)
 	updatedLastRefreshed, hasValidUpdatedLast := normalizeValidRefreshTimestamp(updated.LastRefreshedAt)
 	clonedFromCurrent := false
 	if base == nil {
@@ -278,7 +279,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		}
 	}
 	now := time.Now()
-	if outerReplaced {
+	if outerReplaced && activeRefreshed {
 		if (base != nil && updated.RefreshFailures == base.RefreshFailures) ||
 			(base == nil && updated.RefreshFailures == current.RefreshFailures) ||
 			updated.RefreshFailures == 0 {
@@ -300,8 +301,10 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		} else {
 			merged.NextRefreshAfter = time.Time{}
 		}
-	} else if !updated.NextRefreshAfter.IsZero() || (base != nil && !base.NextRefreshAfter.IsZero()) {
-		merged.NextRefreshAfter = updated.NextRefreshAfter
+	} else if activeRefreshed || !current.NextRefreshAfter.After(now) {
+		if !updated.NextRefreshAfter.IsZero() || (base != nil && !base.NextRefreshAfter.IsZero()) {
+			merged.NextRefreshAfter = updated.NextRefreshAfter
+		}
 	}
 
 	// 2. Error and Status recovery
@@ -371,8 +374,8 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			merged.StatusMessage = current.StatusMessage
 			preserveTOSViolationMetadata(current, merged)
 			preserveClaudeAccountOnHoldMetadata(current, merged)
-		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(now)) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
-			// Successful refresh clears previous auth error and restores active
+		} else if activeRefreshed && (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(now)) && !authMatchesTokenPartition(merged, merged.RejectedAccessToken) {
+			// Successful refresh of the active credential clears previous auth error and restores active.
 			clearTOSViolationMetadata(merged)
 			clearClaudeAccountOnHoldMetadata(merged)
 			merged.Status = StatusActive

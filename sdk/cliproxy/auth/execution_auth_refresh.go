@@ -334,9 +334,10 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 				updated.NextRefreshAfter = exp
 			}
 		}
-		applyPreservedRejectedTokens(base, updated, true)
+		activeRefreshed := activeCredentialRefreshed(base, updated)
+		applyPreservedRejectedTokens(base, updated, activeRefreshed)
 		canServeWithAccessToken := !updated.RequiresSignIn || updated.HasValidAccessToken(now)
-		if canServeWithAccessToken && (updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken) {
+		if activeRefreshed && canServeWithAccessToken && !authMatchesTokenPartition(updated, updated.RejectedAccessToken) {
 			updated.RefreshFailures = 0
 			cleared := reconcileAuthGrantCooldownAfterRefresh(updated, base, true, now)
 			if !cleared && !updated.credentialRetryAfter.After(now) && !effectiveAuthForceUntil(updated).After(now) && !(updated.Quota.Exceeded && updated.Quota.NextRecoverAt.After(now)) {

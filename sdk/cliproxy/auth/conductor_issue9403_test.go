@@ -124,8 +124,8 @@ func TestIssue9403_PairedTerminalErrorRecordedAfterPostErrorCancel(t *testing.T)
 		close(remaining)
 
 		streamRes := manager.wrapStreamResultWithCancel(
-			ctx,
-			auth,
+			ctx, ctx,
+			auth.Clone,
 			"aistudio",
 			model,
 			model,
@@ -136,6 +136,7 @@ func TestIssue9403_PairedTerminalErrorRecordedAfterPostErrorCancel(t *testing.T)
 			false,
 			cliproxyexecutor.Options{Stream: true},
 			manager.nextExecutionSeq(),
+			time.Now(),
 			nil,
 		)
 		for range streamRes.Chunks {
